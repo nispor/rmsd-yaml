@@ -5,8 +5,8 @@ use std::str::FromStr;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 
 use crate::{
-    Error, ErrorKind, Mapping, YamlParseOption, YamlParser, YamlPosition,
-    YamlScalarStyle, YamlTag,
+    Error, ErrorKind, Mapping, YamlParseOption, YamlPosition, YamlScalarStyle,
+    YamlTag, parser_stream,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -95,10 +95,7 @@ impl Value {
         input: &str,
         option: &YamlParseOption,
     ) -> Result<Self, Error> {
-        let events = YamlParser::parse_to_events_with_max_depth(
-            input,
-            option.max_depth,
-        )?;
+        let events = parser_stream::parse_to_events(input, option.max_depth)?;
         Self::compose_with_limits(events, option.max_depth, option.max_nodes)
     }
 }

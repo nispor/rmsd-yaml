@@ -313,7 +313,7 @@ fn yaml_test_suit_stream_iteration() {
             .to_string();
         let input_yaml = read_file(&test_path.join(INPUT_YAML_FILE_NAME));
         let is_error = test_path.join("error").exists();
-        let documents = crate::Deserializer::from_str(&input_yaml);
+        let documents = crate::stream::Deserializer::from_str(&input_yaml);
         let mut saw_error = false;
         let mut documents_len = 0usize;
 

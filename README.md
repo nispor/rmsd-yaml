@@ -3,7 +3,7 @@
 A pure-Rust YAML serializer and deserializer implementing the
 [`serde`](https://serde.rs) traits. Single-document APIs target
 `serde_yaml` compatibility. Incremental multi-document parsing uses the
-lending `StreamDeserializer` API.
+lending `BorrowedDeserializer` API.
 
 ## Features
 
@@ -64,16 +64,16 @@ match &value.data {
 
 ## Multi-document streams
 
-`StreamDeserializer` incrementally yields one borrowed document at a
+`BorrowedDeserializer` incrementally yields one borrowed document at a
 time. A document keeps the stream mutably borrowed until it is
 deserialized or dropped:
 
 ```rust
-use rmsd_yaml::{StreamDeserializer, Value};
+use rmsd_yaml::{BorrowedDeserializer, Value};
 use serde::Deserialize;
 
 let input = "---\nname: first\n---\nname: second\n";
-let mut documents = StreamDeserializer::from_str(input)?;
+let mut documents = BorrowedDeserializer::from_str(input)?;
 while let Some(document) = documents.next_document()? {
     let value = Value::deserialize(document)?;
     println!("{value:?}");
@@ -81,9 +81,9 @@ while let Some(document) = documents.next_document()? {
 # Ok::<(), rmsd_yaml::Error>(())
 ```
 
-The older `Deserializer` iterator remains available for source
-compatibility. It buffers one document's events before returning an
-item.
+`ReaderDeserializer` offers the same document-at-a-time workflow for
+reader input. It buffers only the document currently being assembled,
+not the complete stream.
 
 Dumping multiple documents into one stream uses `Serializer`; the
 first document follows the normal options and later documents are
@@ -122,13 +122,13 @@ let yaml = to_string_with_opt(
 ## Limitations
 
 * `from_str`/`from_reader` reject multi-document streams with
-  `ErrorKind::NoSupportMultipleDocuments`; use `StreamDeserializer`
+  `ErrorKind::NoSupportMultipleDocuments`; use `BorrowedDeserializer`
   for those.
-* `StreamDeserializer` is currently limited to borrowed `&str` input.
-  Reader-backed streaming input is not implemented yet.
-* Some complex pull-parser nodes, including property-heavy or
-  complex-key block maps and selected flow fallbacks, still use the
-  recursive parser for bounded node-level buffering.
+* `BorrowedDeserializer` can borrow direct plain scalars and unescaped
+  quoted scalars. Folded, multiline, escaped, and block scalars remain
+  owned because their decoded text differs from the input slice.
+* `ReaderDeserializer` uses owned scalars and buffers the current
+  document while it is being assembled.
 * Byte-identical round-trip is not promised. `Value::to_string()`
   re-emits parsed documents as faithfully as supported, but
   yaml-test-suite corner cases requiring extensive design changes

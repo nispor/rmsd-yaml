@@ -95,7 +95,7 @@ fn reader_rejects_invalid_utf8_with_error() {
     // panic, and not a silently parsed document).
     let bytes = [0xff, 0xfe, 0x00, 0x80, 0x41];
     let err = from_reader::<_, Value>(Cursor::new(&bytes)).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::Bug);
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidUtf8);
     assert!(
         err.msg().contains("stream did not contain valid UTF-8"),
         "got: {}",

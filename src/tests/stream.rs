@@ -1,19 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     io::{self, Cursor, Read},
+    rc::Rc,
 };
 
 use serde::Deserialize;
 
 use crate::{
-    Deserializer, ErrorKind, Serializer, Value, YamlParseOption, from_str,
-    from_str_with_opt, from_value, to_writer,
+    ErrorKind, ReaderDeserializer, Serializer, Value, YamlParseOption,
+    from_str, from_str_with_opt, from_value, stream::Deserializer, to_writer,
 };
 
 fn document_value(document: crate::DocumentDeserializer) -> Value {
     Value::deserialize(document).unwrap()
+}
+
+#[test]
+fn reader_deserializer_yields_owned_documents() {
+    let mut documents = ReaderDeserializer::from_reader(Cursor::new(
+        "---\nname: first\n---\nname: second\n",
+    ))
+    .unwrap();
+    let first = document_value(documents.next_document().unwrap().unwrap());
+    let second = document_value(documents.next_document().unwrap().unwrap());
+    assert_eq!(first.get("name").unwrap().as_str().unwrap(), "first");
+    assert_eq!(second.get("name").unwrap().as_str().unwrap(), "second");
+    assert!(documents.next_document().unwrap().is_none());
+}
+
+struct ChunkReader {
+    input: Cursor<Vec<u8>>,
+    read_bytes: Rc<Cell<usize>>,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = buf.len().min(3);
+        let read = self.input.read(&mut buf[..limit])?;
+        self.read_bytes.set(self.read_bytes.get() + read);
+        Ok(read)
+    }
+}
+
+#[test]
+fn reader_deserializer_yields_before_the_reader_is_exhausted() {
+    let input = "---\nname: first\n---\nname: second\n";
+    let read_bytes = Rc::new(Cell::new(0));
+    let reader = ChunkReader {
+        input: Cursor::new(input.as_bytes().to_vec()),
+        read_bytes: Rc::clone(&read_bytes),
+    };
+    let mut documents = ReaderDeserializer::from_reader(reader).unwrap();
+    let first = document_value(documents.next_document().unwrap().unwrap());
+    assert_eq!(first.get("name").unwrap().as_str().unwrap(), "first");
+    assert!(read_bytes.get() < input.len());
 }
 
 #[test]
@@ -430,7 +473,7 @@ impl Read for FailingReader {
 fn reader_errors_are_surfaced() {
     let error = crate::from_reader::<_, Value>(FailingReader { failed: false })
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Bug);
+    assert_eq!(error.kind(), ErrorKind::Io);
     assert!(error.msg().contains("reader failed"));
 }
 

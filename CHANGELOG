@@ -1,19 +1,28 @@
 # Changelog
 ## [Unreleased]
 ### New features
- - `StreamDeserializer` provides lending multi-document deserialization
+ - `BorrowedDeserializer` provides lending multi-document deserialization
    without buffering the complete document event stream.
  - The pull parser yields events from resumable block and flow
    collection frames, with lazy per-document validation.
- - `Deserializer` iterates multi-document streams lazily; each item is
-   a `DocumentDeserializer`. `from_str`/`from_reader` constructors are
-   provided (reader input is buffered before parsing).
+ - `ReaderDeserializer` incrementally accepts reader input, retaining
+   only the current document, and yields `DocumentDeserializer` values.
+ - Borrowed deserialization now supports direct plain and unescaped
+   quoted `&str` scalar targets.
  - `from_value()` converts an owned `Value` back into a `T`.
  - `to_writer()`/`to_writer_with_opt()` write a single document.
  - `Serializer` emits multiple documents into one stream, separating
    them with `---`.
  - Single-document deserialization now walks the event stream directly
    instead of composing a `Value` tree first.
+
+### Breaking changes
+ - The public streaming APIs are now `BorrowedDeserializer` for `&str`
+   input and `ReaderDeserializer` for reader input. The previous
+   iterator-based `Deserializer` and `StreamDeserializer` names were
+   removed.
+ - `ErrorKind` is now `#[non_exhaustive]` and distinguishes `Io` and
+   `InvalidUtf8` failures.
 
 ### Bug fixes
  - deserializer: Move sequence/map/enum data out of the `Value` tree

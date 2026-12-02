@@ -357,6 +357,26 @@ fn test_deserialize_string() {
 }
 
 #[test]
+fn borrowed_plain_scalars_borrow_from_input() {
+    let borrowed: &str = from_str("hello").unwrap();
+    assert_eq!(borrowed, "hello");
+    let quoted: &str = from_str("'hello'").unwrap();
+    assert_eq!(quoted, "hello");
+
+    let map: std::collections::BTreeMap<&str, &str> =
+        from_str("name: value\n").unwrap();
+    assert_eq!(map.get("name"), Some(&"value"));
+
+    let crlf: std::collections::BTreeMap<&str, &str> =
+        from_str("first: one\r\nsecond: two\r\n").unwrap();
+    assert_eq!(crlf.get("second"), Some(&"two"));
+
+    let aliased: std::collections::BTreeMap<&str, &str> =
+        from_str("a: &value borrowed\nb: *value\n").unwrap();
+    assert_eq!(aliased.get("b"), Some(&"borrowed"));
+}
+
+#[test]
 fn test_deserialize_unit_and_option() {
     assert_eq!(from_str::<()>("").unwrap(), ());
     assert_eq!(from_str::<Option<u32>>("").unwrap(), None);

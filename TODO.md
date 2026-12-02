@@ -1,8 +1,8 @@
-- Complete pull-parser coverage for complex block-map keys, node
-  properties, aliases, and selected flow entries. These cases still
-  use a bounded recursive fallback and can buffer one complex node.
-- Truly streaming reader input: `Deserializer::from_reader` buffers the
-  whole reader before parsing (the document iterator itself is lazy).
-- Borrowed deserialization (`T: Deserialize<'de>` yielding `&str`)
-  requires borrowing scalar slices from the input; scalars are owned
-  `String`s today.
+- Bound retained alias data in reader mode. Anchored event subtrees are
+  currently retained until the end of the document so aliases can be
+  replayed after the corresponding source bytes have been compacted.
+- Avoid re-parsing the buffered reader document after every additional
+  chunk. This is currently bounded to one document but remains O(n²)
+  for a document delivered in many very small reads.
+- Avoid capturing a complete tagged node in the stream Serde adapter
+  when exposing it through serde's enum mechanism.

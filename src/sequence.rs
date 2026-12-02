@@ -155,18 +155,16 @@ impl<'a> YamlParser<'a> {
                     let next_indent =
                         next_line.chars().take_while(|c| *c == ' ').count();
                     self.handle_node(next_indent, next_indent, None, None)?;
-                } else {
-                    if self.scanner.remains().is_empty() {
-                        // Empty array
-                        self.push_event(YamlEvent::Scalar(
-                            None,
-                            None,
-                            String::new(),
-                            YamlScalarStyle::Plain,
-                            self.scanner.done_pos,
-                            self.scanner.done_pos,
-                        ));
-                    }
+                } else if self.scanner.remains().is_empty() {
+                    // Empty array
+                    self.push_event(YamlEvent::Scalar(
+                        None,
+                        None,
+                        String::new(),
+                        YamlScalarStyle::Plain,
+                        self.scanner.done_pos,
+                        self.scanner.done_pos,
+                    ));
                 }
             } else if trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
                 let tab_after_dash = trimmed.starts_with("-\t");
