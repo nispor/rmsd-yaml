@@ -172,12 +172,30 @@ impl<'a> YamlParser<'a> {
         anchor: Option<String>,
         tag: Option<String>,
     ) -> Result<(), Error> {
+        self.handle_block_map_with_key_props(
+            first_indent_count,
+            rest_indent_count,
+            anchor,
+            tag,
+            None,
+        )
+    }
+
+    fn handle_block_map_with_key_props(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        anchor: Option<String>,
+        tag: Option<String>,
+        key_props: Option<(Option<String>, Option<String>)>,
+    ) -> Result<(), Error> {
         log::trace!(
             "handle_block_map {first_indent_count} {rest_indent_count} {:?}",
             self.scanner.remains()
         );
         let saved_block_indent = self.block_indent;
         let saved_map_key_indent = self.map_key_indent;
+        let saved_pending_key_props = self.pending_key_props_len();
         self.block_indent = Some(rest_indent_count);
         self.map_key_indent = None;
         self.push_event(YamlEvent::MapStart(
@@ -186,6 +204,9 @@ impl<'a> YamlParser<'a> {
             YamlCollectionStyle::Block,
             self.scanner.next_pos,
         ));
+        if let Some((anchor, tag)) = key_props {
+            self.defer_key_props(anchor, tag);
+        }
         self.push_state(YamlState::InBlockMapKey);
         let mut value_first_indent_count = first_indent_count;
         let mut value_rest_indent_count = first_indent_count;
@@ -330,12 +351,13 @@ impl<'a> YamlParser<'a> {
                     // indentation stays intact; stop at same-line key
                     // content.
                     self.skip_comment_and_empty_lines();
-                    let key_events_start = self.events_len();
+                    self.begin_event_capture();
                     self.handle_explicit_key(key_line)?;
                     self.pop_state();
                     self.push_state(YamlState::InBlockMapValue);
                     self.scanner.skip_flow_separation();
                     let mut value_consumed = false;
+                    let mut key_capture_ended = false;
                     if self.scanner.peek_char() == Some(':')
                         && matches!(
                             self.scanner.remains().chars().nth(1),
@@ -355,23 +377,25 @@ impl<'a> YamlParser<'a> {
                         // line follows. Plain-scalar keys never arrive
                         // here: `handle_explicit_key()` re-parses them
                         // as compact mappings up front.
-                        let key_events =
-                            self.take_events_since(key_events_start);
+                        let key_events = self.end_event_capture();
+                        key_capture_ended = true;
                         self.push_event(YamlEvent::MapStart(
                             None,
                             None,
                             YamlCollectionStyle::Block,
                             self.scanner.next_pos,
                         ));
-                        for event in key_events {
-                            self.push_event(event);
-                        }
+                        self.emit_events(key_events);
                         self.scanner.next_char(); // consume ':'
                         self.parse_explicit_value_after_colon()?;
                         self.push_event(YamlEvent::MapEnd(
                             self.scanner.done_pos,
                         ));
                         self.scanner.skip_flow_separation();
+                    }
+                    if !key_capture_ended {
+                        let key_events = self.end_event_capture();
+                        self.emit_events(key_events);
                     }
                     if self.scanner.peek_char() == Some(':')
                         && matches!(
@@ -848,6 +872,7 @@ impl<'a> YamlParser<'a> {
         }
 
         self.push_event(YamlEvent::MapEnd(self.scanner.done_pos));
+        self.truncate_pending_key_props(saved_pending_key_props);
         self.pop_state();
         self.block_indent = saved_block_indent;
         self.map_key_indent = saved_map_key_indent;
@@ -1007,9 +1032,13 @@ impl<'a> YamlParser<'a> {
                 if flow_collection_is_key(first_line) {
                     let key_column =
                         self.scanner.next_pos.column.saturating_sub(1);
-                    let events_start = self.events_len();
-                    self.handle_block_map(0, key_column, None, None)?;
-                    self.attach_props_to_compact_key(events_start, anchor, tag);
+                    self.handle_block_map_with_key_props(
+                        0,
+                        key_column,
+                        None,
+                        None,
+                        Some((anchor, tag)),
+                    )?;
                 } else if self.scanner.peek_char() == Some('[') {
                     self.handle_flow_seq(anchor, tag)?;
                 } else {
@@ -1083,9 +1112,13 @@ impl<'a> YamlParser<'a> {
                 {
                     let key_column =
                         self.scanner.next_pos.column.saturating_sub(1);
-                    let events_start = self.events_len();
-                    self.handle_block_map(0, key_column, None, None)?;
-                    self.attach_props_to_compact_key(events_start, anchor, tag);
+                    self.handle_block_map_with_key_props(
+                        0,
+                        key_column,
+                        None,
+                        None,
+                        Some((anchor, tag)),
+                    )?;
                     return Ok(());
                 }
                 // A plain-scalar key on the `?` line. Unlike an
