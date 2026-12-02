@@ -169,7 +169,9 @@ where
 ///
 /// let mut option = YamlParseOption::default();
 /// option.max_depth = 4;
-/// let err = from_str_with_opt::<i32>("[[[[[1]]]]]", option).unwrap_err();
+/// let err =
+///     from_str_with_opt::<rmsd_yaml::Value>("[[[[[1]]]]]", option)
+///         .unwrap_err();
 /// assert_eq!(err.kind(), rmsd_yaml::ErrorKind::RecursionLimitExceeded);
 /// ```
 pub fn from_str_with_opt<'a, T>(
@@ -179,7 +181,27 @@ pub fn from_str_with_opt<'a, T>(
 where
     T: Deserialize<'a>,
 {
-    T::deserialize(crate::stream::Deserializer::from_str_with_opt(s, option))
+    let mut stream = crate::StreamDeserializer::from_str_with_opt(s, option)?;
+    let Some(document) = stream.next_document()? else {
+        return T::deserialize(&mut YamlDeserializer {
+            parsed: Value::default(),
+            path: String::new(),
+        });
+    };
+    let value = T::deserialize(document)?;
+    let (has_second, second_error) = stream.skip_next_document()?;
+    if has_second {
+        if let Some(error) = second_error {
+            return Err(error);
+        }
+        return Err(Error::new(
+            ErrorKind::NoSupportMultipleDocuments,
+            "No support of multiple YAML documents".to_string(),
+            YamlPosition::default(),
+            YamlPosition::default(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Interpret a [`Value`] as an instance of type `T`, mirroring

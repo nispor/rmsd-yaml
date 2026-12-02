@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 
 //! A pure-Rust YAML serializer and deserializer implementing the
-//! [`serde`](https://serde.rs) traits, designed as a drop-in
-//! replacement for `serde_yaml` with minimal dependencies.
+//! [`serde`](https://serde.rs) traits. Single-document APIs target
+//! `serde_yaml` compatibility; incremental multi-document parsing uses
+//! [`StreamDeserializer`].
 //!
 //! # Examples
 //!
@@ -40,19 +41,21 @@
 //! # Ok::<(), rmsd_yaml::Error>(())
 //! ```
 //!
-//! Multi-document streams are parsed with [`Deserializer`] and dumped
-//! with [`Serializer`]. The single-document helpers ([`from_str`],
-//! [`from_reader`], [`to_string`]) reject a stream with more than one
-//! document.
+//! Multi-document streams are parsed incrementally with
+//! [`StreamDeserializer`] and dumped with [`Serializer`]. The older
+//! [`Deserializer`] iterator remains available for compatibility. The
+//! single-document helpers ([`from_str`], [`from_reader`],
+//! [`to_string`]) reject a stream with more than one document.
 //!
 //! ```
-//! use rmsd_yaml::{Deserializer, Value};
+//! use rmsd_yaml::{StreamDeserializer, Value};
 //! use serde::Deserialize;
 //!
-//! let mut documents = Deserializer::from_str("---\na: 1\n---\na: 2\n");
-//! let first = Value::deserialize(documents.next().unwrap())?;
-//! let second = Value::deserialize(documents.next().unwrap())?;
-//! assert!(documents.next().is_none());
+//! let mut documents =
+//!     StreamDeserializer::from_str("---\na: 1\n---\na: 2\n")?;
+//! let first = Value::deserialize(documents.next_document()?.unwrap())?;
+//! let second = Value::deserialize(documents.next_document()?.unwrap())?;
+//! assert!(documents.next_document()?.is_none());
 //! assert_eq!(first.get("a").unwrap().as_str()?, "1");
 //! assert_eq!(second.get("a").unwrap().as_str()?, "2");
 //! # Ok::<(), rmsd_yaml::Error>(())
@@ -67,7 +70,6 @@ mod event;
 pub(crate) mod event_de;
 mod map;
 mod parser;
-#[allow(dead_code)]
 mod parser_stream;
 mod position;
 mod scalar;
@@ -77,6 +79,7 @@ mod sequence;
 mod serializer;
 mod state;
 mod stream;
+mod stream_lending;
 mod tag;
 mod value;
 mod variant;
@@ -98,6 +101,7 @@ pub use self::{
         to_string_with_opt, to_writer, to_writer_with_opt,
     },
     stream::{Deserializer, DocumentDeserializer},
+    stream_lending::{StreamDeserializer, StreamDocumentDeserializer},
     value::{Value, ValueData, ValueMeta},
 };
 pub(crate) use self::{

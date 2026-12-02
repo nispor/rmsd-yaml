@@ -1,14 +1,16 @@
 # rmsd_yaml
 
 A pure-Rust YAML serializer and deserializer implementing the
-[`serde`](https://serde.rs) traits, designed as a drop-in replacement
-for `serde_yaml` with minimal dependencies (`serde`, `indexmap`, `log`).
+[`serde`](https://serde.rs) traits. Single-document APIs target
+`serde_yaml` compatibility. Incremental multi-document parsing uses the
+lending `StreamDeserializer` API.
 
 ## Features
 
 - YAML 1.2.2 support
 - API similar to serde-yaml
 - Multi-document stream parsing and dumping
+- Incremental parser and lending document deserializer
 - No `unsafe` code; no C bindings
 
 ## Quick start
@@ -62,20 +64,26 @@ match &value.data {
 
 ## Multi-document streams
 
-`Deserializer` iterates the documents of a stream lazily. Each item is
-a single-document deserializer:
+`StreamDeserializer` incrementally yields one borrowed document at a
+time. A document keeps the stream mutably borrowed until it is
+deserialized or dropped:
 
 ```rust
-use rmsd_yaml::{Deserializer, Value};
+use rmsd_yaml::{StreamDeserializer, Value};
 use serde::Deserialize;
 
 let input = "---\nname: first\n---\nname: second\n";
-for document in Deserializer::from_str(input) {
+let mut documents = StreamDeserializer::from_str(input)?;
+while let Some(document) = documents.next_document()? {
     let value = Value::deserialize(document)?;
     println!("{value:?}");
 }
 # Ok::<(), rmsd_yaml::Error>(())
 ```
+
+The older `Deserializer` iterator remains available for source
+compatibility. It buffers one document's events before returning an
+item.
 
 Dumping multiple documents into one stream uses `Serializer`; the
 first document follows the normal options and later documents are
@@ -114,8 +122,13 @@ let yaml = to_string_with_opt(
 ## Limitations
 
 * `from_str`/`from_reader` reject multi-document streams with
-  `ErrorKind::NoSupportMultipleDocuments`; use `Deserializer` for
-  those.
+  `ErrorKind::NoSupportMultipleDocuments`; use `StreamDeserializer`
+  for those.
+* `StreamDeserializer` is currently limited to borrowed `&str` input.
+  Reader-backed streaming input is not implemented yet.
+* Some complex pull-parser nodes, including property-heavy or
+  complex-key block maps and selected flow fallbacks, still use the
+  recursive parser for bounded node-level buffering.
 * Byte-identical round-trip is not promised. `Value::to_string()`
   re-emits parsed documents as faithfully as supported, but
   yaml-test-suite corner cases requiring extensive design changes

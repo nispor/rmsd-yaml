@@ -1,5 +1,6 @@
-- Truly incremental single-document parsing: the parser currently
-  buffers one document's events, so memory is O(largest document).
+- Complete pull-parser coverage for complex block-map keys, node
+  properties, aliases, and selected flow entries. These cases still
+  use a bounded recursive fallback and can buffer one complex node.
 - Truly streaming reader input: `Deserializer::from_reader` buffers the
   whole reader before parsing (the document iterator itself is lazy).
 - Borrowed deserialization (`T: Deserialize<'de>` yielding `&str`)

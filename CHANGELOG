@@ -1,6 +1,10 @@
 # Changelog
 ## [Unreleased]
 ### New features
+ - `StreamDeserializer` provides lending multi-document deserialization
+   without buffering the complete document event stream.
+ - The pull parser yields events from resumable block and flow
+   collection frames, with lazy per-document validation.
  - `Deserializer` iterates multi-document streams lazily; each item is
    a `DocumentDeserializer`. `from_str`/`from_reader` constructors are
    provided (reader input is buffered before parsing).
