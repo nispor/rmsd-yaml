@@ -32,6 +32,10 @@ pub(crate) struct YamlParser<'a> {
     /// as an explicit value on the same line, unlike an implicit one
     /// (`a: b: c` is an error).
     pub(crate) in_explicit_value: bool,
+    /// Whether the node currently being parsed is the key of an
+    /// explicit block-mapping entry. Such keys may span lines and do
+    /// not require an implicit `:` terminator.
+    pub(crate) in_explicit_key: bool,
     /// The 0-based column of the current block mapping's first key;
     /// subsequent keys must sit at the same column.
     pub(crate) map_key_indent: Option<usize>,
@@ -103,6 +107,24 @@ pub(crate) enum NodeStart {
     Properties,
     TabsConsumed,
     Empty,
+}
+
+#[derive(Debug)]
+pub(crate) enum BlockNodePrefix {
+    Content {
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        anchor: Option<String>,
+        tag: Option<String>,
+        same_line: bool,
+        property_start: YamlPosition,
+        anchor_was_first: bool,
+    },
+    Empty {
+        anchor: Option<String>,
+        tag: Option<String>,
+        pos: YamlPosition,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +284,7 @@ impl<'a> YamlParser<'a> {
     /// Reject raw characters outside YAML's printable subset (YAML
     /// 1.2.2 SPEC, 5.1): C0 controls other than tab/LF/CR, DEL, the C1
     /// controls other than NEL, and U+FFFE/U+FFFF.
+    #[cfg(test)]
     pub(crate) fn validate_input(input: &str) -> Result<(), Error> {
         Self::validate_input_from(input, 1)
     }
@@ -307,6 +330,7 @@ impl<'a> YamlParser<'a> {
             pending_key_props: Vec::new(),
             block_indent: None,
             in_explicit_value: false,
+            in_explicit_key: false,
             map_key_indent: None,
             seq_entry_indent: None,
             tag_handles: HashMap::new(),
@@ -320,6 +344,7 @@ impl<'a> YamlParser<'a> {
 
     /// Build a parser for a stream, validating the input and applying
     /// the configurable nesting limit.
+    #[cfg(test)]
     pub(crate) fn new_with_max_depth(
         input: &'a str,
         max_depth: usize,
@@ -355,9 +380,13 @@ impl<'a> YamlParser<'a> {
         self.max_depth
     }
 
-    pub(crate) fn new_streaming(input: &'a str, max_depth: usize) -> Self {
+    pub(crate) fn new_streaming_at(
+        input: &'a str,
+        max_depth: usize,
+        start_line: usize,
+    ) -> Self {
         let input = Self::strip_bom(input);
-        Self::new_validated(input, max_depth, true, 1)
+        Self::new_validated(input, max_depth, true, start_line)
     }
 
     pub(crate) fn take_all_events(&mut self) -> Vec<YamlEvent> {
@@ -367,6 +396,7 @@ impl<'a> YamlParser<'a> {
     /// Like [`Self::parse_to_events`], but nodes nested deeper than
     /// `max_depth` are rejected instead of the default
     /// `MAX_NESTING_DEPTH`. Backs `YamlParseOption::max_depth`.
+    #[cfg(test)]
     pub(crate) fn parse_to_events_with_max_depth(
         input: &'a str,
         max_depth: usize,
@@ -389,7 +419,7 @@ impl<'a> YamlParser<'a> {
     /// once the stream has no more documents.
     ///
     /// Parsing one document per call is what makes the public
-    /// multi-document [`Deserializer`](crate::Deserializer) lazy: a
+    /// multi-document parser lazy: a
     /// later malformed document does not prevent an earlier one from
     /// being used, and no whole-stream event vector is retained.
     pub(crate) fn next_document(
@@ -1044,25 +1074,75 @@ impl<'a> YamlParser<'a> {
     /// Parse exactly one scalar node and return its event without
     /// retaining the document event buffer.
     #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_scalar_event(
         &mut self,
         first_indent_count: usize,
         rest_indent_count: usize,
         anchor: Option<String>,
         tag: Option<String>,
+        explicit_key: bool,
+        scalar_start: Option<YamlPosition>,
+        explicit_end: Option<YamlPosition>,
     ) -> Result<Option<YamlEvent>, Error> {
         self.begin_event_capture();
+        let saved = self.in_explicit_key;
+        self.in_explicit_key = explicit_key;
         let result = self.handle_scalar(
             first_indent_count,
             rest_indent_count,
             anchor,
             tag,
         );
+        self.in_explicit_key = saved;
         let events = self.end_event_capture();
         result?;
-        match events.as_slice() {
-            [] => Ok(None),
-            [event] => Ok(Some(event.clone())),
+        match events.len() {
+            0 => Ok(None),
+            1 => {
+                let mut event =
+                    events.into_iter().next().expect("length checked");
+                if let Some(start) = scalar_start
+                    && let YamlEvent::Scalar(_, _, _, _, event_start, _) =
+                        &mut event
+                {
+                    *event_start = start;
+                }
+                if explicit_key
+                    && matches!(
+                        self.scanner.peek_char(),
+                        Some('\n') | Some('\r')
+                    )
+                {
+                    self.scanner.next_char();
+                    if self.scanner.peek_char() == Some('\n') {
+                        self.scanner.next_char();
+                    }
+                    if let YamlEvent::Scalar(_, _, _, _, _, end) = &mut event {
+                        *end = self.scanner.done_pos;
+                    }
+                } else if explicit_key
+                    && let YamlEvent::Scalar(
+                        _,
+                        _,
+                        _,
+                        YamlScalarStyle::Plain,
+                        start,
+                        end,
+                    ) = &mut event
+                    && start.line == end.line
+                    && end.line < self.scanner.next_pos.line
+                {
+                    if let Some(hint) = explicit_end
+                        && hint.line == end.line
+                    {
+                        *end = hint;
+                    } else {
+                        end.column += 1;
+                    }
+                }
+                Ok(Some(event))
+            }
             _ => Err(Error::new(
                 ErrorKind::Bug,
                 format!(
@@ -1073,6 +1153,267 @@ impl<'a> YamlParser<'a> {
                 self.scanner.next_pos,
             )),
         }
+    }
+
+    /// Parse flow-context node properties without parsing the decorated
+    /// node.
+    pub(crate) fn parse_flow_node_properties(
+        &mut self,
+        mut anchor: Option<String>,
+        mut tag: Option<String>,
+    ) -> Result<(Option<String>, Option<String>), Error> {
+        self.scanner.skip_flow_separation();
+        loop {
+            match self.scanner.peek_char() {
+                Some('&') => {
+                    if anchor.is_some() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidAnchor,
+                            "Node can have at most one anchor".to_string(),
+                            self.scanner.next_pos,
+                            self.scanner.next_pos,
+                        ));
+                    }
+                    anchor = Some(self.handle_anchor()?);
+                    self.scanner.skip_flow_separation();
+                }
+                Some('!') => {
+                    if tag.is_some() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidAnchor,
+                            "Node can have at most one tag".to_string(),
+                            self.scanner.next_pos,
+                            self.scanner.next_pos,
+                        ));
+                    }
+                    tag = self.handle_tag()?;
+                    self.scanner.skip_flow_separation();
+                }
+                _ => return Ok((anchor, tag)),
+            }
+        }
+    }
+
+    /// Parse one flow scalar and return its event directly.
+    pub(crate) fn parse_flow_scalar_event(
+        &mut self,
+        anchor: Option<String>,
+        tag: Option<String>,
+    ) -> Result<YamlEvent, Error> {
+        self.begin_event_capture();
+        let result = match self.scanner.peek_char() {
+            Some('\'') => self.handle_single_quoted_flow_scalar(anchor, tag, 0),
+            Some('"') => self.handle_double_quoted_flow_scalar(anchor, tag, 0),
+            Some(_) => self.handle_flow_plain_scalar(anchor, tag),
+            None => Ok(()),
+        };
+        let events = self.end_event_capture();
+        result?;
+        match events.as_slice() {
+            [event] => Ok(event.clone()),
+            _ => Err(Error::new(
+                ErrorKind::Bug,
+                format!(
+                    "flow scalar parser emitted {} events instead of one",
+                    events.len()
+                ),
+                self.scanner.next_pos,
+                self.scanner.next_pos,
+            )),
+        }
+    }
+
+    /// Consume block-context node properties and return the location of
+    /// the node content they decorate. The scanner must be positioned at
+    /// the first `&` or `!` property token.
+    pub(crate) fn parse_block_node_prefix(
+        &mut self,
+        mut anchor: Option<String>,
+        mut tag: Option<String>,
+    ) -> Result<BlockNodePrefix, Error> {
+        let first_indent_count;
+        let rest_indent_count;
+        let mut property_found = false;
+        let first_property_is_anchor = self
+            .scanner
+            .peek_line()
+            .map(|line| line.trim_start_matches(' ').starts_with('&'))
+            .unwrap_or(false);
+        let mut after_first_anchor = None;
+        while let Some(property_line) = self.scanner.peek_line() {
+            let property_trimmed = property_line.trim_start_matches(' ');
+            let property_indent =
+                property_line.chars().take_while(|c| *c == ' ').count();
+            if self.cur_state().is_block_map_value()
+                && self.scanner.done_pos.line != self.scanner.next_pos.line
+                && let Some(floor) = self.block_indent
+                && property_indent <= floor
+            {
+                break;
+            }
+
+            let first_token =
+                property_trimmed.split([' ', '\t']).next().unwrap_or("");
+            let is_prop_first =
+                first_token.starts_with('!') || first_token.starts_with('&');
+            let rest_after_first = property_trimmed[first_token.len()..]
+                .trim_start_matches([' ', '\t']);
+            let second_token =
+                rest_after_first.split([' ', '\t']).next().unwrap_or("");
+            let is_prop_second =
+                second_token.starts_with('!') || second_token.starts_with('&');
+            if (anchor.is_some() || tag.is_some())
+                && is_prop_first
+                && is_prop_second
+                && (property_trimmed.contains(": ")
+                    || property_trimmed.ends_with(':'))
+            {
+                property_found = true;
+                break;
+            }
+
+            if property_trimmed.starts_with('&') {
+                if anchor.is_none() {
+                    self.scanner.advance(property_indent);
+                    anchor = Some(self.handle_anchor()?);
+                    if after_first_anchor.is_none() {
+                        after_first_anchor = Some(self.scanner.next_pos);
+                    }
+                    property_found = true;
+                } else if let Some(after_anchor) =
+                    property_trimmed.split_once([' ', '\t'])
+                {
+                    let after_anchor = after_anchor.1.trim_start_matches(' ');
+                    if after_anchor.contains(": ")
+                        || after_anchor.ends_with(':')
+                    {
+                        property_found = true;
+                        break;
+                    }
+                    return Err(Error::new(
+                        ErrorKind::InvalidAnchor,
+                        format!(
+                            "Node can have at most one anchor, but got: \
+                             {property_line}"
+                        ),
+                        self.scanner.next_pos,
+                        self.scanner.next_pos,
+                    ));
+                } else {
+                    return Err(Error::new(
+                        ErrorKind::InvalidAnchor,
+                        format!(
+                            "Node can have at most one anchor, but got: \
+                             {property_line}"
+                        ),
+                        self.scanner.next_pos,
+                        self.scanner.next_pos,
+                    ));
+                }
+            } else if property_trimmed.starts_with('!') {
+                if tag.is_none() {
+                    self.scanner.advance(property_indent);
+                    tag = self.handle_tag()?;
+                    property_found = true;
+                } else {
+                    return Err(Error::new(
+                        ErrorKind::InvalidAnchor,
+                        format!(
+                            "Node can have at most one tag, but got: \
+                             {property_line}"
+                        ),
+                        self.scanner.next_pos,
+                        self.scanner.next_pos,
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+
+        if !property_found {
+            return Err(Error::new(
+                ErrorKind::InvalidAnchor,
+                "Node can have at most one anchor and one tag".to_string(),
+                self.scanner.next_pos,
+                self.scanner.next_pos,
+            ));
+        }
+
+        if self.scanner.done_pos.line == self.scanner.next_pos.line
+            && let Some(content_line) = self.scanner.peek_line()
+        {
+            let content_trimmed = content_line.trim_start_matches(' ');
+            if content_trimmed.starts_with("- ") || content_trimmed == "-" {
+                return Err(Error::new(
+                    ErrorKind::InvalidAnchor,
+                    format!(
+                        "Node property cannot be placed before a block \
+                         sequence entry on the same line: {content_line}"
+                    ),
+                    self.scanner.next_pos,
+                    self.scanner.next_pos,
+                ));
+            }
+        }
+
+        self.skip_comment_and_empty_lines();
+        let content_more_indented = self
+            .block_indent
+            .map(|indent| {
+                self.scanner
+                    .peek_line()
+                    .map(|line| {
+                        let line_indent =
+                            line.chars().take_while(|c| *c == ' ').count();
+                        line_indent > indent
+                            || (self.cur_state().is_block_map_value()
+                                && line_indent == indent
+                                && line
+                                    .trim_start_matches(' ')
+                                    .starts_with("- "))
+                    })
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+
+        if content_more_indented
+            && self.scanner.done_pos.line != self.scanner.next_pos.line
+            && let Some(content_line) = self.scanner.peek_line()
+        {
+            let content_indent =
+                content_line.chars().take_while(|c| *c == ' ').count();
+            first_indent_count = content_indent;
+            rest_indent_count = content_indent;
+        } else if self.scanner.done_pos.line == self.scanner.next_pos.line
+            && !matches!(
+                self.scanner.peek_char(),
+                None | Some('\n') | Some('\r')
+            )
+        {
+            first_indent_count = 0;
+            rest_indent_count = self.scanner.done_pos.column;
+        } else {
+            return Ok(BlockNodePrefix::Empty {
+                anchor,
+                tag,
+                pos: self.scanner.done_pos,
+            });
+        }
+
+        Ok(BlockNodePrefix::Content {
+            first_indent_count,
+            rest_indent_count,
+            anchor,
+            tag,
+            same_line: self.scanner.done_pos.line == self.scanner.next_pos.line,
+            property_start: if first_property_is_anchor {
+                after_first_anchor.unwrap_or(self.scanner.next_pos)
+            } else {
+                self.scanner.next_pos
+            },
+            anchor_was_first: first_property_is_anchor,
+        })
     }
 
     /// Handle a container or scalar
@@ -1673,6 +2014,9 @@ impl<'a> YamlParser<'a> {
             // The comment must be separated from the closing indicator
             // by a space (`]#comment` is an error).
             Some('#') if saw_space => Ok(()),
+            // A flow collection may itself be an implicit block-mapping
+            // key, in which case the following `:` belongs to the map.
+            Some(':') if self.cur_state().is_block_map_key() => Ok(()),
             Some(c) => Err(Error::new(
                 ErrorKind::UnexpectedYamlNodeType,
                 format!(

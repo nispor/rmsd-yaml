@@ -19,12 +19,11 @@ struct StreamState {
 /// A lending, incremental multi-document deserializer over borrowed
 /// YAML input.
 ///
-/// Unlike [`Deserializer`](crate::Deserializer), this type does not
-/// implement `Iterator`. A document borrows the stream until its
-/// deserialization finishes or it is dropped, so two document cursors
-/// cannot advance the same parser concurrently.
+/// A document borrows the stream until its deserialization finishes or
+/// it is dropped, so two document cursors cannot advance the same
+/// parser concurrently.
 #[derive(Debug)]
-pub struct StreamDeserializer<'de> {
+pub struct BorrowedDeserializer<'de> {
     parser: StreamingParser<'de>,
     max_depth: usize,
     max_nodes: usize,
@@ -32,7 +31,7 @@ pub struct StreamDeserializer<'de> {
     state: Rc<RefCell<StreamState>>,
 }
 
-impl<'de> StreamDeserializer<'de> {
+impl<'de> BorrowedDeserializer<'de> {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(input: &'de str) -> Result<Self, Error> {
         Self::from_str_with_opt(input, YamlParseOption::default())
@@ -53,7 +52,7 @@ impl<'de> StreamDeserializer<'de> {
 
     pub fn next_document(
         &mut self,
-    ) -> Result<Option<StreamDocumentDeserializer<'_, 'de>>, Error> {
+    ) -> Result<Option<BorrowedDocumentDeserializer<'_, 'de>>, Error> {
         if let Some(error) = self.state.borrow_mut().pending_error.take() {
             return Err(error);
         }
@@ -82,13 +81,15 @@ impl<'de> StreamDeserializer<'de> {
 
         match self.parser.next_event()? {
             Some(YamlEvent::DocumentStart(..)) => {
+                let input = self.parser.input();
                 let cursor = EventCursor::new(Box::new(&mut self.parser));
                 let inner = StreamEventDeserializer::new(
                     cursor,
+                    input,
                     self.max_depth,
                     self.max_nodes,
                 );
-                Ok(Some(StreamDocumentDeserializer {
+                Ok(Some(BorrowedDocumentDeserializer {
                     inner,
                     state: Rc::clone(&self.state),
                     finished: false,
@@ -126,15 +127,15 @@ impl<'de> StreamDeserializer<'de> {
     }
 }
 
-/// A borrowed document cursor from [`StreamDeserializer`].
-pub struct StreamDocumentDeserializer<'stream, 'de> {
-    inner: StreamEventDeserializer<'stream>,
+/// A borrowed document cursor from [`BorrowedDeserializer`].
+pub struct BorrowedDocumentDeserializer<'stream, 'de> {
+    inner: StreamEventDeserializer<'stream, 'de>,
     state: Rc<RefCell<StreamState>>,
     finished: bool,
     _input: PhantomData<&'de str>,
 }
 
-impl StreamDocumentDeserializer<'_, '_> {
+impl BorrowedDocumentDeserializer<'_, '_> {
     fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         self.finished = true;
         match result {
@@ -153,7 +154,7 @@ impl StreamDocumentDeserializer<'_, '_> {
     }
 }
 
-impl Drop for StreamDocumentDeserializer<'_, '_> {
+impl Drop for BorrowedDocumentDeserializer<'_, '_> {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
@@ -178,7 +179,7 @@ macro_rules! forward_stream_document_method {
     };
 }
 
-impl<'de> de::Deserializer<'de> for StreamDocumentDeserializer<'_, 'de> {
+impl<'de> de::Deserializer<'de> for BorrowedDocumentDeserializer<'_, 'de> {
     type Error = Error;
 
     forward_stream_document_method!(deserialize_any);
@@ -303,7 +304,7 @@ mod tests {
             name: String,
         }
 
-        let mut stream = StreamDeserializer::from_str(
+        let mut stream = BorrowedDeserializer::from_str(
             "---\nname: first\n---\nname: second\n",
         )
         .unwrap();
@@ -321,7 +322,8 @@ mod tests {
     #[test]
     fn dropping_a_document_skips_its_remaining_events() {
         let mut stream =
-            StreamDeserializer::from_str("---\n- 1\n- 2\n---\n- 3\n").unwrap();
+            BorrowedDeserializer::from_str("---\n- 1\n- 2\n---\n- 3\n")
+                .unwrap();
         drop(stream.next_document().unwrap().unwrap());
         let second: Value =
             Value::deserialize(stream.next_document().unwrap().unwrap())
@@ -332,7 +334,7 @@ mod tests {
     #[test]
     fn aliases_work_with_the_streaming_cursor() {
         let mut stream =
-            StreamDeserializer::from_str("a: &value [1, 2]\nb: *value\n")
+            BorrowedDeserializer::from_str("a: &value [1, 2]\nb: *value\n")
                 .unwrap();
         let value: Value =
             Value::deserialize(stream.next_document().unwrap().unwrap())
@@ -346,7 +348,7 @@ mod tests {
     #[test]
     fn malformed_later_document_is_lazy() {
         let mut stream =
-            StreamDeserializer::from_str("---\nname: first\n---\nbad: [\n")
+            BorrowedDeserializer::from_str("---\nname: first\n---\nbad: [\n")
                 .unwrap();
         #[derive(Deserialize)]
         struct Document {

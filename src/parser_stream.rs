@@ -3,21 +3,21 @@
 use std::collections::VecDeque;
 
 use crate::{
-    Error, ErrorKind, YamlCollectionStyle, YamlEvent, YamlParser,
+    Error, ErrorKind, YamlCollectionStyle, YamlEvent, YamlParser, YamlPosition,
     YamlScalarStyle, YamlState,
     parser::{
-        BlockMapTrigger, NodeStart, is_document_end_marker,
-        is_document_start_marker, tab_content_is_block_node,
+        BlockMapTrigger, BlockNodePrefix, NodeStart, is_document_end_marker,
+        is_document_start_marker, quoted_scalar_is_key,
+        tab_content_is_block_node,
     },
 };
 
 /// A pull parser that keeps only the active collections and the
 /// current node's events in memory.
 ///
-/// Block sequences are fully resumable. Other node kinds are emitted
-/// through the existing recursive node parser as a migration fallback;
-/// this keeps the event sequence identical while collection frames are
-/// introduced incrementally.
+/// Every node kind is parsed through resumable collection and node
+/// frames; the recursive parser is used only as a differential test
+/// oracle.
 #[derive(Debug)]
 pub(crate) struct StreamingParser<'a> {
     input: &'a str,
@@ -36,8 +36,16 @@ pub(crate) struct StreamingParser<'a> {
 
 impl<'a> StreamingParser<'a> {
     pub(crate) fn new(input: &'a str, max_depth: usize) -> Result<Self, Error> {
+        Self::new_at(input, max_depth, 1)
+    }
+
+    pub(crate) fn new_at(
+        input: &'a str,
+        max_depth: usize,
+        start_line: usize,
+    ) -> Result<Self, Error> {
         let input = YamlParser::strip_bom(input);
-        let parser = YamlParser::new_streaming(input, max_depth);
+        let parser = YamlParser::new_streaming_at(input, max_depth, start_line);
         Ok(Self {
             input,
             parser,
@@ -48,10 +56,14 @@ impl<'a> StreamingParser<'a> {
             in_document: false,
             root_started: false,
             validation_start_offset: 0,
-            validation_start_line: 1,
+            validation_start_line: start_line,
             document_start_offset: 0,
-            document_start_line: 1,
+            document_start_line: start_line,
         })
+    }
+
+    pub(crate) fn input(&self) -> &'a str {
+        self.input
     }
 
     pub(crate) fn next_event(&mut self) -> Result<Option<YamlEvent>, Error> {
@@ -92,7 +104,15 @@ impl<'a> StreamingParser<'a> {
 
             if !self.root_started {
                 self.root_started = true;
-                if !self.start_node(0, 0, None, None)? {
+                if !self.start_node(
+                    0,
+                    0,
+                    None,
+                    None,
+                    NodeMode::Normal,
+                    None,
+                    None,
+                )? {
                     self.finish_current_document()?;
                 }
                 continue;
@@ -114,11 +134,24 @@ impl<'a> StreamingParser<'a> {
                         args.rest_indent_count,
                         args.anchor,
                         args.tag,
+                        args.mode,
+                        args.scalar_start,
+                        args.scalar_end,
                     )?;
                 }
                 FrameAction::Done => {
+                    let parent_expects_key_separator = matches!(
+                        self.frames.last(),
+                        Some(Frame::BlockMap(frame))
+                            if matches!(
+                                frame.stage,
+                                BlockMapStage::AwaitImplicitKey { .. }
+                                    | BlockMapStage::AwaitExplicitKey { .. }
+                            )
+                    );
                     if frame.is_flow()
                         && !self.frames.last().is_some_and(Frame::is_flow)
+                        && !parent_expects_key_separator
                     {
                         self.parser.expect_flow_end_separation()?;
                     }
@@ -143,12 +176,16 @@ impl<'a> StreamingParser<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_node(
         &mut self,
-        first_indent_count: usize,
-        rest_indent_count: usize,
-        anchor: Option<String>,
-        tag: Option<String>,
+        mut first_indent_count: usize,
+        mut rest_indent_count: usize,
+        mut anchor: Option<String>,
+        mut tag: Option<String>,
+        mode: NodeMode,
+        scalar_start: Option<YamlPosition>,
+        scalar_end: Option<YamlPosition>,
     ) -> Result<bool, Error> {
         if self.frames.len() >= self.parser.max_depth() {
             return Err(Error::new(
@@ -162,11 +199,97 @@ impl<'a> StreamingParser<'a> {
                 self.parser.scanner.next_pos,
             ));
         }
-
-        match self
-            .parser
-            .classify_node_start(first_indent_count, rest_indent_count)?
+        if mode == NodeMode::Flow {
+            return self.start_flow_node(anchor, tag);
+        }
+        if mode == NodeMode::ExplicitKey
+            && self
+                .parser
+                .scanner
+                .peek_line()
+                .map(|line| line.trim_start_matches(' ').starts_with(':'))
+                .unwrap_or(false)
         {
+            let pos = scalar_start.unwrap_or(self.parser.scanner.next_pos);
+            self.parser.push_event(YamlEvent::Scalar(
+                anchor,
+                tag,
+                String::new(),
+                YamlScalarStyle::Plain,
+                pos,
+                pos,
+            ));
+            return Ok(false);
+        }
+        let node_start_pos = self.parser.scanner.next_pos;
+
+        let starts_with_properties = self
+            .parser
+            .scanner
+            .peek_line()
+            .map(|line| {
+                let trimmed = line.trim_start_matches(' ');
+                trimmed.starts_with('&') || trimmed.starts_with('!')
+            })
+            .unwrap_or(false);
+        let mut node_start = if starts_with_properties {
+            NodeStart::Properties
+        } else {
+            self.parser
+                .classify_node_start(first_indent_count, rest_indent_count)?
+        };
+        if mode == NodeMode::ImplicitKey {
+            node_start = match node_start {
+                NodeStart::BlockMap {
+                    trigger: BlockMapTrigger::QuotedKey,
+                    ..
+                } => NodeStart::QuotedScalar,
+                NodeStart::BlockMap {
+                    trigger:
+                        BlockMapTrigger::AliasKey
+                        | BlockMapTrigger::Separator
+                        | BlockMapTrigger::TrailingColon,
+                    ..
+                } => {
+                    let starts_with_alias = self
+                        .parser
+                        .scanner
+                        .peek_line()
+                        .map(|line| {
+                            line.trim_start_matches(' ').starts_with('*')
+                        })
+                        .unwrap_or(false);
+                    if starts_with_alias {
+                        NodeStart::Alias
+                    } else {
+                        NodeStart::PlainScalar
+                    }
+                }
+                NodeStart::BlockMap {
+                    trigger: BlockMapTrigger::FlowKey,
+                    ..
+                } => {
+                    let indent_count = self
+                        .parser
+                        .scanner
+                        .peek_line()
+                        .map(|line| {
+                            line.chars().take_while(|c| *c == ' ').count()
+                        })
+                        .unwrap_or(0);
+                    let remaining =
+                        &self.parser.scanner.remains()[indent_count..];
+                    if remaining.starts_with('[') {
+                        NodeStart::FlowSequence
+                    } else {
+                        NodeStart::FlowMap
+                    }
+                }
+                other => other,
+            };
+        }
+
+        match node_start {
             NodeStart::BlockSequence { indent_count } => {
                 self.frames.push(Frame::BlockSequence(
                     BlockSequenceFrame::new(indent_count, anchor, tag),
@@ -176,10 +299,8 @@ impl<'a> StreamingParser<'a> {
             NodeStart::BlockMap {
                 first_indent_count,
                 rest_indent_count,
-                trigger:
-                    trigger @ (BlockMapTrigger::Separator
-                    | BlockMapTrigger::TrailingColon),
-            } if self.can_stream_block_map()? => {
+                trigger,
+            } => {
                 self.frames.push(Frame::BlockMap(BlockMapFrame::new(
                     first_indent_count,
                     rest_indent_count,
@@ -208,10 +329,24 @@ impl<'a> StreamingParser<'a> {
                     rest_indent_count,
                     anchor,
                     tag,
+                    mode == NodeMode::ExplicitKey,
+                    scalar_start,
+                    scalar_end,
                 )? {
                     self.parser.push_event(event);
                 }
-                self.parser.expect_flow_end_separation()?;
+                let parent_expects_key_separator = matches!(
+                    self.frames.last(),
+                    Some(Frame::BlockMap(frame))
+                        if matches!(
+                            frame.stage,
+                            BlockMapStage::AwaitImplicitKey { .. }
+                                | BlockMapStage::AwaitExplicitKey { .. }
+                        )
+                );
+                if mode == NodeMode::Normal && !parent_expects_key_separator {
+                    self.parser.expect_flow_end_separation()?;
+                }
                 Ok(false)
             }
             NodeStart::PlainScalar => {
@@ -220,12 +355,23 @@ impl<'a> StreamingParser<'a> {
                     rest_indent_count,
                     anchor,
                     tag,
+                    mode == NodeMode::ExplicitKey,
+                    scalar_start,
+                    scalar_end,
                 )? {
                     self.parser.push_event(event);
                 }
                 Ok(false)
             }
-            NodeStart::TabsConsumed => self.start_node(0, 0, anchor, tag),
+            NodeStart::TabsConsumed => self.start_node(
+                0,
+                0,
+                anchor,
+                tag,
+                mode,
+                scalar_start,
+                scalar_end,
+            ),
             NodeStart::Empty => {
                 let pos = self.parser.scanner.done_pos;
                 self.parser.push_event(YamlEvent::Scalar(
@@ -238,16 +384,186 @@ impl<'a> StreamingParser<'a> {
                 ));
                 Ok(false)
             }
-            NodeStart::Alias
-            | NodeStart::BlockMap { .. }
-            | NodeStart::Properties => {
-                self.parser.handle_node(
-                    first_indent_count,
-                    rest_indent_count,
-                    anchor,
-                    tag,
-                )?;
+            NodeStart::Alias => {
+                let indent_count = self
+                    .parser
+                    .scanner
+                    .peek_line()
+                    .map(|line| line.chars().take_while(|c| *c == ' ').count())
+                    .unwrap_or(0);
+                self.parser.scanner.advance(indent_count);
+                if anchor.is_some() || tag.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidAnchor,
+                        "Alias cannot carry node properties".to_string(),
+                        self.parser.scanner.next_pos,
+                        self.parser.scanner.next_pos,
+                    ));
+                }
+                let name = self.parser.handle_alias()?;
+                let pos = self.parser.scanner.next_pos;
+                self.parser.push_event(YamlEvent::Alias(name, pos));
+                self.parser.skip_comment_and_empty_lines();
                 Ok(false)
+            }
+            NodeStart::Properties => {
+                let indent_count = self
+                    .parser
+                    .scanner
+                    .peek_line()
+                    .map(|line| line.chars().take_while(|c| *c == ' ').count())
+                    .unwrap_or(0);
+                self.parser.scanner.advance(indent_count);
+                match self.parser.parse_block_node_prefix(anchor, tag)? {
+                    BlockNodePrefix::Content {
+                        first_indent_count: next_first_indent_count,
+                        rest_indent_count: next_rest_indent_count,
+                        anchor: next_anchor,
+                        tag: next_tag,
+                        same_line,
+                        property_start,
+                        anchor_was_first,
+                    } => {
+                        if mode == NodeMode::ImplicitKey && !same_line {
+                            return Err(Error::new(
+                                ErrorKind::InvalidImplicitKey,
+                                "A tagged or anchored mapping key must have \
+                                 content or a ':' on the same line"
+                                    .to_string(),
+                                self.parser.scanner.next_pos,
+                                self.parser.scanner.next_pos,
+                            ));
+                        }
+                        let nested_properties = if !same_line {
+                            self.parser
+                                .scanner
+                                .peek_line()
+                                .map(|line| {
+                                    let trimmed = line.trim_start_matches(' ');
+                                    trimmed.starts_with('&')
+                                        || trimmed.starts_with('!')
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if nested_properties {
+                            let inner_start_pos = self.parser.scanner.next_pos;
+                            let inner = self
+                                .parser
+                                .parse_block_node_prefix(None, None)?;
+                            if let BlockNodePrefix::Content {
+                                first_indent_count: inner_first_indent_count,
+                                rest_indent_count: inner_rest_indent_count,
+                                anchor: inner_anchor,
+                                tag: inner_tag,
+                                same_line: true,
+                                property_start: inner_property_start,
+                                anchor_was_first: inner_anchor_was_first,
+                            } = inner
+                                && let NodeStart::BlockMap { trigger, .. } =
+                                    self.parser.classify_node_start(
+                                        inner_first_indent_count,
+                                        inner_rest_indent_count,
+                                    )?
+                            {
+                                self.frames.push(Frame::BlockMap(
+                                    BlockMapFrame::with_properties(
+                                        first_indent_count,
+                                        rest_indent_count,
+                                        trigger,
+                                        next_anchor,
+                                        next_tag,
+                                        inner_anchor,
+                                        inner_tag,
+                                        inner_start_pos,
+                                        Some(inner_property_start),
+                                        inner_anchor_was_first,
+                                    ),
+                                ));
+                                return Ok(true);
+                            }
+                            return Err(Error::new(
+                                ErrorKind::Bug,
+                                "nested node properties did not lead to a \
+                                 block mapping"
+                                    .to_string(),
+                                self.parser.scanner.next_pos,
+                                self.parser.scanner.next_pos,
+                            ));
+                        }
+                        let same_line_map_trigger = if same_line
+                            && mode != NodeMode::ImplicitKey
+                        {
+                            if self.parser.scanner.peek_char() == Some(':') {
+                                Some(BlockMapTrigger::Separator)
+                            } else if self
+                                .parser
+                                .scanner
+                                .peek_line()
+                                .map(|line| {
+                                    let trimmed = line.trim_start_matches(' ');
+                                    (trimmed.starts_with('\'')
+                                        || trimmed.starts_with('"'))
+                                        && quoted_scalar_is_key(trimmed)
+                                })
+                                .unwrap_or(false)
+                            {
+                                Some(BlockMapTrigger::QuotedKey)
+                            } else if let NodeStart::BlockMap {
+                                trigger, ..
+                            } = self.parser.classify_node_start(
+                                next_first_indent_count,
+                                next_rest_indent_count,
+                            )? {
+                                Some(trigger)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(trigger) = same_line_map_trigger {
+                            self.frames.push(Frame::BlockMap(
+                                BlockMapFrame::with_first_key_props(
+                                    first_indent_count,
+                                    rest_indent_count,
+                                    trigger,
+                                    next_anchor,
+                                    next_tag,
+                                    node_start_pos,
+                                    property_start,
+                                    anchor_was_first,
+                                ),
+                            ));
+                            return Ok(true);
+                        }
+                        first_indent_count = next_first_indent_count;
+                        rest_indent_count = next_rest_indent_count;
+                        anchor = next_anchor;
+                        tag = next_tag;
+                        self.start_node(
+                            first_indent_count,
+                            rest_indent_count,
+                            anchor,
+                            tag,
+                            mode,
+                            scalar_start,
+                            scalar_end,
+                        )
+                    }
+                    BlockNodePrefix::Empty { anchor, tag, pos } => {
+                        self.parser.push_event(YamlEvent::Scalar(
+                            anchor,
+                            tag,
+                            String::new(),
+                            YamlScalarStyle::Plain,
+                            pos,
+                            pos,
+                        ));
+                        Ok(false)
+                    }
+                }
             }
         }
     }
@@ -255,6 +571,59 @@ impl<'a> StreamingParser<'a> {
     fn drain_parser_events(&mut self) {
         let events = self.parser.take_all_events();
         self.pending.extend(events);
+    }
+
+    fn start_flow_node(
+        &mut self,
+        anchor: Option<String>,
+        tag: Option<String>,
+    ) -> Result<bool, Error> {
+        let (anchor, tag) =
+            self.parser.parse_flow_node_properties(anchor, tag)?;
+        match self.parser.scanner.peek_char() {
+            Some('[') => {
+                self.frames.push(Frame::FlowSequence(FlowSequenceFrame::new(
+                    anchor, tag,
+                )));
+                Ok(true)
+            }
+            Some('{') => {
+                self.frames
+                    .push(Frame::FlowMap(FlowMapFrame::new(anchor, tag)));
+                Ok(true)
+            }
+            Some('*') => {
+                if anchor.is_some() || tag.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidAnchor,
+                        "Alias cannot carry node properties".to_string(),
+                        self.parser.scanner.next_pos,
+                        self.parser.scanner.next_pos,
+                    ));
+                }
+                let name = self.parser.handle_alias()?;
+                let pos = self.parser.scanner.next_pos;
+                self.parser.push_event(YamlEvent::Alias(name, pos));
+                Ok(false)
+            }
+            Some(',') | Some(']') | Some('}') | None => {
+                let pos = self.parser.scanner.next_pos;
+                self.parser.push_event(YamlEvent::Scalar(
+                    anchor,
+                    tag,
+                    String::new(),
+                    YamlScalarStyle::Plain,
+                    pos,
+                    pos,
+                ));
+                Ok(false)
+            }
+            Some('\'') | Some('"') | Some(_) => {
+                let event = self.parser.parse_flow_scalar_event(anchor, tag)?;
+                self.parser.push_event(event);
+                Ok(false)
+            }
+        }
     }
 
     fn advance_flow_indentation(parser: &mut YamlParser<'_>) {
@@ -265,53 +634,51 @@ impl<'a> StreamingParser<'a> {
             .unwrap_or(0);
         parser.scanner.advance(leading_spaces);
     }
+}
 
-    /// Conservatively select the streamed block-map frame only when
-    /// every key at the mapping's indentation has the implicit
-    /// plain-scalar form supported by the current frame. Complex keys
-    /// continue through the recursive oracle until their dedicated
-    /// key frames are implemented.
-    fn can_stream_block_map(&self) -> Result<bool, Error> {
-        let Some(first_line) = self.parser.scanner.peek_line() else {
-            return Ok(false);
-        };
-        let key_indent = first_line.chars().take_while(|c| *c == ' ').count();
-        for line in self.parser.scanner.remains().lines() {
-            let trimmed = line.trim_start_matches(' ');
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let indent = line.chars().take_while(|c| *c == ' ').count();
-            if indent < key_indent
-                || is_document_start_marker(line)
-                || is_document_end_marker(line)
-            {
-                break;
-            }
-            if indent != key_indent {
-                continue;
-            }
-            let code = crate::parser::strip_inline_comment(trimmed);
-            if code.starts_with([
-                '?', ':', '\'', '"', '[', '{', '*', '&', '!', '-',
-            ]) {
-                return Ok(false);
-            }
-            if let Some(separator) =
-                crate::parser::find_key_value_separator(code)
-            {
-                let value = code[separator + 1..].trim_start();
-                if value.starts_with(['&', '!']) {
-                    return Ok(false);
+pub(crate) fn parse_to_events(
+    input: &str,
+    max_depth: usize,
+) -> Result<Vec<YamlEvent>, Error> {
+    let mut parser = StreamingParser::new(input, max_depth)?;
+    let mut events = Vec::new();
+    while let Some(event) = parser.next_event()? {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+pub(crate) struct ParsedDocument {
+    pub(crate) events: Vec<YamlEvent>,
+    pub(crate) consumed: usize,
+    pub(crate) next_line: usize,
+    pub(crate) terminated: bool,
+}
+
+pub(crate) fn parse_first_document(
+    input: &str,
+    max_depth: usize,
+    start_line: usize,
+) -> Result<Option<ParsedDocument>, Error> {
+    let mut parser = StreamingParser::new_at(input, max_depth, start_line)?;
+    let mut events = Vec::new();
+    loop {
+        match parser.next_event()? {
+            Some(YamlEvent::StreamStart) => {}
+            Some(YamlEvent::StreamEnd) | None => return Ok(None),
+            Some(event) => {
+                let document_end = matches!(event, YamlEvent::DocumentEnd(..));
+                events.push(event);
+                if document_end {
+                    return Ok(Some(ParsedDocument {
+                        events,
+                        consumed: parser.parser.offset(),
+                        next_line: parser.parser.current_line(),
+                        terminated: parser.parser.is_doc_terminated(),
+                    }));
                 }
-                continue;
             }
-            if code.ends_with(':') {
-                continue;
-            }
-            return Ok(false);
         }
-        Ok(true)
     }
 }
 
@@ -354,12 +721,23 @@ enum FrameAction {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeMode {
+    Normal,
+    ImplicitKey,
+    ExplicitKey,
+    Flow,
+}
+
 #[derive(Debug)]
 struct NodeArgs {
     first_indent_count: usize,
     rest_indent_count: usize,
     anchor: Option<String>,
     tag: Option<String>,
+    mode: NodeMode,
+    scalar_start: Option<YamlPosition>,
+    scalar_end: Option<YamlPosition>,
 }
 
 #[derive(Debug)]
@@ -470,6 +848,9 @@ impl BlockSequenceFrame {
                         rest_indent_count: next_indent,
                         anchor: None,
                         tag: None,
+                        mode: NodeMode::Normal,
+                        scalar_start: None,
+                        scalar_end: None,
                     }));
                 } else if parser.scanner.remains().is_empty() {
                     let pos = parser.scanner.done_pos;
@@ -532,6 +913,9 @@ impl BlockSequenceFrame {
                             rest_indent_count: indent,
                             anchor: None,
                             tag: None,
+                            mode: NodeMode::Normal,
+                            scalar_start: None,
+                            scalar_end: None,
                         }));
                     } else {
                         while !matches!(
@@ -559,6 +943,9 @@ impl BlockSequenceFrame {
                         rest_indent_count: entry_floor,
                         anchor: None,
                         tag: None,
+                        mode: NodeMode::Normal,
+                        scalar_start: None,
+                        scalar_end: None,
                     }));
                 }
                 return Ok(FrameAction::Continue);
@@ -586,7 +973,19 @@ impl BlockSequenceFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockMapStage {
-    Key,
+    NeedKey,
+    AwaitImplicitKey {
+        key_indent: usize,
+        start_remaining_chars: usize,
+    },
+    AwaitExplicitKey {
+        key_column: usize,
+        indicator_line: usize,
+    },
+    NeedCompactValue {
+        key_column: usize,
+    },
+    AwaitCompactValue,
     AwaitValue,
 }
 
@@ -602,7 +1001,10 @@ struct BlockMapFrame {
     is_first_line: bool,
     anchor: Option<String>,
     tag: Option<String>,
-    trigger: BlockMapTrigger,
+    start_pos: Option<YamlPosition>,
+    first_key_props: Option<(Option<String>, Option<String>)>,
+    first_key_start: Option<YamlPosition>,
+    inline_first_key: bool,
     started: bool,
 }
 
@@ -612,10 +1014,10 @@ impl BlockMapFrame {
         rest_indent_count: usize,
         anchor: Option<String>,
         tag: Option<String>,
-        trigger: BlockMapTrigger,
+        _trigger: BlockMapTrigger,
     ) -> Self {
         Self {
-            stage: BlockMapStage::Key,
+            stage: BlockMapStage::NeedKey,
             first_indent_count,
             rest_indent_count,
             saved_block_indent: None,
@@ -625,9 +1027,70 @@ impl BlockMapFrame {
             is_first_line: true,
             anchor,
             tag,
-            trigger,
+            start_pos: None,
+            first_key_props: None,
+            first_key_start: None,
+            inline_first_key: false,
             started: false,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_first_key_props(
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        trigger: BlockMapTrigger,
+        key_anchor: Option<String>,
+        key_tag: Option<String>,
+        start_pos: YamlPosition,
+        key_start: YamlPosition,
+        anchor_was_first: bool,
+    ) -> Self {
+        Self::with_properties(
+            first_indent_count,
+            rest_indent_count,
+            trigger,
+            None,
+            None,
+            key_anchor,
+            key_tag,
+            start_pos,
+            Some(key_start),
+            anchor_was_first,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_properties(
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        trigger: BlockMapTrigger,
+        map_anchor: Option<String>,
+        map_tag: Option<String>,
+        key_anchor: Option<String>,
+        key_tag: Option<String>,
+        start_pos: YamlPosition,
+        key_start: Option<YamlPosition>,
+        anchor_was_first: bool,
+    ) -> Self {
+        let mut frame = Self::new(
+            first_indent_count,
+            rest_indent_count,
+            map_anchor,
+            map_tag,
+            trigger,
+        );
+        frame.first_key_props = Some((key_anchor, key_tag));
+        frame.first_key_start = key_start.map(|mut pos| {
+            if matches!(trigger, BlockMapTrigger::QuotedKey) && anchor_was_first
+            {
+                pos.column = pos.column.saturating_add(1);
+            }
+            pos
+        });
+        frame.start_pos = Some(start_pos);
+        frame.inline_first_key = true;
+        frame
     }
 
     fn step(
@@ -643,18 +1106,148 @@ impl BlockMapFrame {
                 self.anchor.take(),
                 self.tag.take(),
                 YamlCollectionStyle::Block,
-                parser.scanner.next_pos,
+                self.start_pos.take().unwrap_or(parser.scanner.next_pos),
             ));
             parser.push_state(YamlState::InBlockMapKey);
             self.started = true;
             return Ok(FrameAction::Continue);
         }
 
-        if self.stage == BlockMapStage::AwaitValue {
-            parser.pop_state();
-            parser.push_state(YamlState::InBlockMapKey);
-            self.stage = BlockMapStage::Key;
-            return Ok(FrameAction::Continue);
+        match self.stage {
+            BlockMapStage::AwaitValue => {
+                parser.pop_state();
+                parser.push_state(YamlState::InBlockMapKey);
+                self.stage = BlockMapStage::NeedKey;
+                return Ok(FrameAction::Continue);
+            }
+            BlockMapStage::AwaitImplicitKey {
+                key_indent,
+                start_remaining_chars,
+            } => {
+                while parser.scanner.peek_char() == Some(' ') {
+                    parser.scanner.next_char();
+                }
+                if parser.scanner.peek_char() != Some(':') {
+                    if let Some(line) = parser.scanner.peek_line()
+                        && (line.starts_with("- ")
+                            || line == "-"
+                            || line.starts_with("-\t"))
+                    {
+                        return Err(Error::new(
+                            ErrorKind::InvalidPlainScalarStart,
+                            "Plain scalar should not start with '- '"
+                                .to_string(),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                    return Err(Error::new(
+                        ErrorKind::InvalidImplicitKey,
+                        "Expecting ':' after the mapping key".to_string(),
+                        parser.scanner.next_pos,
+                        parser.scanner.next_pos,
+                    ));
+                }
+                let consumed_chars = start_remaining_chars
+                    .saturating_sub(parser.scanner.remains().chars().count());
+                parser.check_implicit_key_length(
+                    consumed_chars.saturating_sub(key_indent),
+                )?;
+                return self.start_value(parser, key_indent, false);
+            }
+            BlockMapStage::AwaitExplicitKey {
+                key_column,
+                indicator_line,
+            } => {
+                while matches!(
+                    parser.scanner.peek_char(),
+                    Some(' ') | Some('\t')
+                ) {
+                    parser.scanner.next_char();
+                }
+                let same_line_colon = parser.scanner.peek_char() == Some(':')
+                    && parser.scanner.next_pos.line == indicator_line;
+                if same_line_colon {
+                    let key_events = parser.end_event_capture();
+                    parser.push_event(YamlEvent::MapStart(
+                        None,
+                        None,
+                        YamlCollectionStyle::Block,
+                        parser.scanner.next_pos,
+                    ));
+                    parser.emit_events(key_events);
+                    self.stage = BlockMapStage::NeedCompactValue { key_column };
+                    return Ok(FrameAction::Continue);
+                }
+                parser.skip_comment_and_empty_lines();
+                let key_events = parser.end_event_capture();
+                parser.emit_events(key_events);
+                if parser.scanner.peek_char() == Some(':')
+                    && parser.scanner.next_pos.column == key_column + 1
+                {
+                    return self.start_value(parser, key_column, true);
+                }
+                let pos = parser.scanner.done_pos;
+                parser.push_event(YamlEvent::Scalar(
+                    None,
+                    None,
+                    String::new(),
+                    YamlScalarStyle::Plain,
+                    pos,
+                    pos,
+                ));
+                parser.pop_state();
+                parser.push_state(YamlState::InBlockMapKey);
+                self.stage = BlockMapStage::NeedKey;
+                return Ok(FrameAction::Continue);
+            }
+            BlockMapStage::NeedCompactValue { key_column } => {
+                parser.pop_state();
+                parser.push_state(YamlState::InBlockMapValue);
+                let value =
+                    self.parse_value_prefix(parser, key_column, true)?;
+                match value {
+                    Some(args) => {
+                        self.stage = BlockMapStage::AwaitCompactValue;
+                        return Ok(FrameAction::NeedChild(args));
+                    }
+                    None => {
+                        parser.push_event(YamlEvent::MapEnd(
+                            parser.scanner.done_pos,
+                        ));
+                        let pos = parser.scanner.done_pos;
+                        parser.push_event(YamlEvent::Scalar(
+                            None,
+                            None,
+                            String::new(),
+                            YamlScalarStyle::Plain,
+                            pos,
+                            pos,
+                        ));
+                        parser.pop_state();
+                        parser.push_state(YamlState::InBlockMapKey);
+                        self.stage = BlockMapStage::NeedKey;
+                        return Ok(FrameAction::Continue);
+                    }
+                }
+            }
+            BlockMapStage::AwaitCompactValue => {
+                parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
+                let pos = parser.scanner.done_pos;
+                parser.push_event(YamlEvent::Scalar(
+                    None,
+                    None,
+                    String::new(),
+                    YamlScalarStyle::Plain,
+                    pos,
+                    pos,
+                ));
+                parser.pop_state();
+                parser.push_state(YamlState::InBlockMapKey);
+                self.stage = BlockMapStage::NeedKey;
+                return Ok(FrameAction::Continue);
+            }
+            BlockMapStage::NeedKey => {}
         }
 
         let Some(line) = parser.scanner.peek_line() else {
@@ -664,9 +1257,13 @@ impl BlockMapFrame {
             parser.scanner.next_line();
             return Ok(FrameAction::Continue);
         }
-        let cur_indent = line.chars().take_while(|c| *c == ' ').count();
+        let physical_indent = line.chars().take_while(|c| *c == ' ').count();
+        let mut cur_indent = physical_indent;
         let desired_indent_count = if self.is_first_line {
             self.is_first_line = false;
+            if parser.scanner.done_pos.line == parser.scanner.next_pos.line {
+                cur_indent = self.first_indent_count;
+            }
             self.first_indent_count
         } else {
             self.rest_indent_count
@@ -699,14 +1296,16 @@ impl BlockMapFrame {
                 ));
             }
         } else {
-            parser.map_key_indent = Some(
-                if parser.scanner.done_pos.line == parser.scanner.next_pos.line
-                {
-                    parser.scanner.next_pos.column.saturating_sub(1)
-                } else {
-                    cur_indent
-                },
-            );
+            parser.map_key_indent = Some(if self.inline_first_key {
+                cur_indent
+            } else if parser.scanner.done_pos.line
+                == parser.scanner.next_pos.line
+            {
+                parser.scanner.next_pos.column.saturating_sub(1)
+            } else {
+                cur_indent
+            });
+            self.inline_first_key = false;
         }
         if trimmed_line.starts_with('\t')
             && tab_content_is_block_node(trimmed_line.trim_start_matches('\t'))
@@ -720,57 +1319,160 @@ impl BlockMapFrame {
             ));
         }
 
-        // The frame currently handles implicit plain-scalar keys. More
-        // complex keys remain on the recursive fallback path before the
-        // map frame is selected.
-        if self.trigger != BlockMapTrigger::Separator
-            && self.trigger != BlockMapTrigger::TrailingColon
-        {
+        let key_column = parser.map_key_indent.unwrap_or(cur_indent);
+        if trimmed_line.starts_with("::") {
+            let start = parser.scanner.next_pos;
+            parser.scanner.advance(physical_indent.saturating_add(1));
+            parser.push_event(YamlEvent::Scalar(
+                None,
+                None,
+                ":".to_string(),
+                YamlScalarStyle::Plain,
+                start,
+                YamlPosition::new(start.line, start.column.saturating_sub(1)),
+            ));
+            self.stage = BlockMapStage::AwaitImplicitKey {
+                key_indent: key_column,
+                start_remaining_chars: parser.scanner.remains().chars().count(),
+            };
+            return Ok(FrameAction::Continue);
+        }
+        if trimmed_line.starts_with('%') {
             return Err(Error::new(
-                ErrorKind::Bug,
-                "unsupported streaming block-map key trigger".to_string(),
+                ErrorKind::InvalidPlainScalarStart,
+                "Plain scalar should not start with '% '".to_string(),
                 parser.scanner.next_pos,
                 parser.scanner.next_pos,
             ));
         }
-        if trimmed_line.starts_with('?')
-            || trimmed_line.starts_with(':')
-            || trimmed_line.starts_with('&')
-            || trimmed_line.starts_with('*')
-            || trimmed_line.starts_with('!')
-            || trimmed_line.starts_with('[')
-            || trimmed_line.starts_with('{')
-            || trimmed_line.starts_with('\'')
-            || trimmed_line.starts_with('"')
+        if trimmed_line == ":"
+            || trimmed_line.starts_with(": ")
+            || trimmed_line.starts_with(":\t")
+            || trimmed_line.starts_with(":#")
         {
-            return Err(Error::new(
-                ErrorKind::Bug,
-                "complex block-map key reached the streaming frame".to_string(),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
+            parser.scanner.advance(physical_indent);
+            let pos = parser.scanner.next_pos;
+            let (anchor, tag) =
+                self.first_key_props.take().unwrap_or((None, None));
+            self.first_key_start = None;
+            let end = if anchor.is_some() {
+                YamlPosition::new(pos.line, pos.column.saturating_sub(1))
+            } else {
+                pos
+            };
+            parser.push_event(YamlEvent::Scalar(
+                anchor,
+                tag,
+                String::new(),
+                YamlScalarStyle::Plain,
+                pos,
+                end,
             ));
+            return self.start_value(parser, key_column, false);
         }
 
-        parser.begin_event_capture();
-        let parse_result = parser.handle_plain_scalar(
-            desired_indent_count,
-            desired_indent_count,
-            None,
-            None,
-        );
-        let key_events = parser.end_event_capture();
-        parse_result?;
-        parser.emit_events(key_events);
-        self.trigger = if parser.scanner.peek_char() == Some(':') {
-            BlockMapTrigger::Separator
-        } else {
-            BlockMapTrigger::TrailingColon
+        if trimmed_line == "?"
+            || trimmed_line.starts_with("? ")
+            || trimmed_line.starts_with("?\t")
+        {
+            let explicit_line = parser.scanner.next_pos.line;
+            parser.begin_event_capture();
+            let explicit_end_column = parser
+                .scanner
+                .next_pos
+                .column
+                .saturating_add(line.chars().count());
+            parser.scanner.advance(physical_indent);
+            parser.scanner.next_char();
+            parser.skip_block_indicator_separation(
+                trimmed_line.starts_with("?\t"),
+            )?;
+            parser.skip_comment_and_empty_lines();
+            parser.pop_state();
+            parser.push_state(YamlState::InBlockMapKey);
+            let (first_indent_count, rest_indent_count) =
+                if parser.scanner.done_pos.line == parser.scanner.next_pos.line
+                {
+                    (0, parser.block_indent.unwrap_or(0).saturating_add(1))
+                } else if let Some(next_line) = parser.scanner.peek_line() {
+                    let indent =
+                        next_line.chars().take_while(|c| *c == ' ').count();
+                    (indent, indent)
+                } else {
+                    (0, 0)
+                };
+            let empty_key_start = if parser.scanner.done_pos.line
+                != parser.scanner.next_pos.line
+                && parser
+                    .scanner
+                    .peek_line()
+                    .map(|line| line.trim_start_matches(' ').starts_with(':'))
+                    .unwrap_or(false)
+            {
+                Some(YamlPosition::new(explicit_line, explicit_end_column))
+            } else {
+                None
+            };
+            self.stage = BlockMapStage::AwaitExplicitKey {
+                key_column,
+                indicator_line: explicit_line,
+            };
+            return Ok(FrameAction::NeedChild(NodeArgs {
+                first_indent_count,
+                rest_indent_count,
+                anchor: None,
+                tag: None,
+                mode: NodeMode::ExplicitKey,
+                scalar_start: empty_key_start,
+                scalar_end: Some(YamlPosition::new(
+                    explicit_line,
+                    explicit_end_column,
+                )),
+            }));
+        }
+
+        let start_remaining_chars = parser.scanner.remains().chars().count();
+        self.stage = BlockMapStage::AwaitImplicitKey {
+            key_indent: key_column,
+            start_remaining_chars,
         };
+        let (anchor, tag) = self.first_key_props.take().unwrap_or((None, None));
+        let starts_mid_line = parser.scanner.done_pos.line
+            == parser.scanner.next_pos.line
+            && parser.scanner.next_pos.column > 1;
+        Ok(FrameAction::NeedChild(NodeArgs {
+            first_indent_count: if starts_mid_line {
+                0
+            } else {
+                desired_indent_count
+            },
+            rest_indent_count: if starts_mid_line {
+                0
+            } else {
+                desired_indent_count
+            },
+            anchor,
+            tag,
+            mode: NodeMode::ImplicitKey,
+            scalar_start: self.first_key_start.take(),
+            scalar_end: None,
+        }))
+    }
+
+    fn start_value(
+        &mut self,
+        parser: &mut YamlParser<'_>,
+        key_indent: usize,
+        explicit: bool,
+    ) -> Result<FrameAction, Error> {
         parser.pop_state();
         parser.push_state(YamlState::InBlockMapValue);
-
-        let value = self.parse_value_prefix(parser, desired_indent_count)?;
-        match value {
+        let saved = parser.in_explicit_value;
+        parser.in_explicit_value = explicit;
+        let value =
+            self.parse_value_prefix_with_mode(parser, key_indent, explicit);
+        parser.in_explicit_value = saved;
+        match value? {
             Some(args) => {
                 self.stage = BlockMapStage::AwaitValue;
                 Ok(FrameAction::NeedChild(args))
@@ -778,15 +1480,26 @@ impl BlockMapFrame {
             None => {
                 parser.pop_state();
                 parser.push_state(YamlState::InBlockMapKey);
+                self.stage = BlockMapStage::NeedKey;
                 Ok(FrameAction::Continue)
             }
         }
+    }
+
+    fn parse_value_prefix_with_mode(
+        &mut self,
+        parser: &mut YamlParser<'_>,
+        key_indent: usize,
+        explicit: bool,
+    ) -> Result<Option<NodeArgs>, Error> {
+        self.parse_value_prefix(parser, key_indent, explicit)
     }
 
     fn parse_value_prefix(
         &mut self,
         parser: &mut YamlParser<'_>,
         key_indent: usize,
+        explicit: bool,
     ) -> Result<Option<NodeArgs>, Error> {
         if parser.scanner.peek_char() != Some(':') {
             return Err(Error::new(
@@ -797,6 +1510,7 @@ impl BlockMapFrame {
             ));
         }
         parser.scanner.next_char();
+        let empty_value_pos = parser.scanner.next_pos;
         let at_line_end = matches!(
             parser.scanner.peek_char(),
             None | Some('\n') | Some('\r')
@@ -805,7 +1519,7 @@ impl BlockMapFrame {
             parser.scanner.next_char();
             parser.skip_comment_and_empty_lines();
             let Some(next_line) = parser.scanner.peek_line() else {
-                let pos = parser.scanner.done_pos;
+                let pos = empty_value_pos;
                 parser.push_event(YamlEvent::Scalar(
                     None,
                     None,
@@ -841,6 +1555,9 @@ impl BlockMapFrame {
                 rest_indent_count: next_indent,
                 anchor: None,
                 tag: None,
+                mode: NodeMode::Normal,
+                scalar_start: None,
+                scalar_end: None,
             }));
         }
 
@@ -852,7 +1569,7 @@ impl BlockMapFrame {
             parser.scanner.advance_till_linebreak();
             parser.skip_comment_and_empty_lines();
             let Some(next_line) = parser.scanner.peek_line() else {
-                let pos = parser.scanner.done_pos;
+                let pos = empty_value_pos;
                 parser.push_event(YamlEvent::Scalar(
                     None,
                     None,
@@ -888,16 +1605,30 @@ impl BlockMapFrame {
                 rest_indent_count: next_indent,
                 anchor: None,
                 tag: None,
+                mode: NodeMode::Normal,
+                scalar_start: None,
+                scalar_end: None,
             }));
         }
 
         self.value_first_indent_count = 0;
         self.value_rest_indent_count = self.rest_indent_count + 1;
+        if matches!(parser.scanner.peek_char(), Some('&') | Some('!')) {
+            return Ok(Some(NodeArgs {
+                first_indent_count: self.value_first_indent_count,
+                rest_indent_count: self.value_rest_indent_count,
+                anchor: None,
+                tag: None,
+                mode: NodeMode::Normal,
+                scalar_start: None,
+                scalar_end: None,
+            }));
+        }
         let value_start = parser.classify_node_start(
             self.value_first_indent_count,
             self.value_rest_indent_count,
         )?;
-        if matches!(value_start, NodeStart::BlockMap { .. }) {
+        if !explicit && matches!(value_start, NodeStart::BlockMap { .. }) {
             let line = parser.scanner.peek_line().unwrap_or_default();
             return Err(Error::new(
                 ErrorKind::InvalidImplicitKey,
@@ -909,7 +1640,7 @@ impl BlockMapFrame {
                 parser.scanner.next_pos,
             ));
         }
-        if matches!(value_start, NodeStart::BlockSequence { .. }) {
+        if !explicit && matches!(value_start, NodeStart::BlockSequence { .. }) {
             let line = parser.scanner.peek_line().unwrap_or_default();
             return Err(Error::new(
                 ErrorKind::InvalidSequnceStartIndicator,
@@ -926,6 +1657,9 @@ impl BlockMapFrame {
             rest_indent_count: self.value_rest_indent_count,
             anchor: None,
             tag: None,
+            mode: NodeMode::Normal,
+            scalar_start: None,
+            scalar_end: None,
         }))
     }
 
@@ -947,6 +1681,20 @@ struct FlowSequenceFrame {
     tag: Option<String>,
     started: bool,
     flow_start_line: usize,
+    stage: FlowSequenceStage,
+}
+
+#[derive(Debug)]
+enum FlowSequenceStage {
+    NeedEntry,
+    AwaitImplicitKey {
+        start_line: usize,
+        start_remaining_chars: usize,
+    },
+    AwaitExplicitKey,
+    NeedValue,
+    AwaitValue,
+    AfterEntry,
 }
 
 impl FlowSequenceFrame {
@@ -956,6 +1704,7 @@ impl FlowSequenceFrame {
             tag,
             started: false,
             flow_start_line: 0,
+            stage: FlowSequenceStage::NeedEntry,
         }
     }
 
@@ -980,6 +1729,173 @@ impl FlowSequenceFrame {
             return Ok(FrameAction::Continue);
         }
 
+        match self.stage {
+            FlowSequenceStage::AwaitImplicitKey {
+                start_line,
+                start_remaining_chars,
+            } => {
+                parser.scanner.skip_flow_separation();
+                if parser.scanner.peek_char() == Some(':') {
+                    if parser.scanner.next_pos.line != start_line {
+                        return Err(Error::new(
+                            ErrorKind::InvalidImplicitKey,
+                            "Implicit mapping key must be contained in a \
+                             single line"
+                                .to_string(),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                    parser.check_implicit_key_length(
+                        start_remaining_chars.saturating_sub(
+                            parser.scanner.remains().chars().count(),
+                        ),
+                    )?;
+                    let key_events = parser.end_event_capture();
+                    parser.push_event(YamlEvent::MapStart(
+                        None,
+                        None,
+                        YamlCollectionStyle::Flow,
+                        parser.scanner.next_pos,
+                    ));
+                    parser.emit_events(key_events);
+                    parser.scanner.next_char();
+                    self.stage = FlowSequenceStage::NeedValue;
+                    return Ok(FrameAction::Continue);
+                }
+                let key_events = parser.end_event_capture();
+                parser.emit_events(key_events);
+                self.stage = FlowSequenceStage::AfterEntry;
+                return Ok(FrameAction::Continue);
+            }
+            FlowSequenceStage::AwaitExplicitKey => {
+                parser.scanner.skip_flow_separation();
+                if parser.scanner.peek_char() == Some(':') {
+                    parser.scanner.next_char();
+                    self.stage = FlowSequenceStage::NeedValue;
+                } else {
+                    let pos = parser.scanner.next_pos;
+                    parser.push_event(YamlEvent::Scalar(
+                        None,
+                        None,
+                        String::new(),
+                        YamlScalarStyle::Plain,
+                        pos,
+                        pos,
+                    ));
+                    parser
+                        .push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
+                    self.stage = FlowSequenceStage::AfterEntry;
+                }
+                return Ok(FrameAction::Continue);
+            }
+            FlowSequenceStage::AwaitValue => {
+                parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
+                self.stage = FlowSequenceStage::AfterEntry;
+                return Ok(FrameAction::Continue);
+            }
+            FlowSequenceStage::NeedValue => {
+                parser.scanner.skip_flow_separation();
+                if matches!(
+                    parser.scanner.peek_char(),
+                    Some(',') | Some(']') | Some('}') | None
+                ) {
+                    let pos = parser.scanner.next_pos;
+                    parser.push_event(YamlEvent::Scalar(
+                        None,
+                        None,
+                        String::new(),
+                        YamlScalarStyle::Plain,
+                        pos,
+                        pos,
+                    ));
+                    parser
+                        .push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
+                    self.stage = FlowSequenceStage::AfterEntry;
+                    return Ok(FrameAction::Continue);
+                }
+                self.stage = FlowSequenceStage::AwaitValue;
+                return Ok(FrameAction::NeedChild(NodeArgs {
+                    first_indent_count: 0,
+                    rest_indent_count: 0,
+                    anchor: None,
+                    tag: None,
+                    mode: NodeMode::Flow,
+                    scalar_start: None,
+                    scalar_end: None,
+                }));
+            }
+            FlowSequenceStage::AfterEntry => {
+                parser.scanner.skip_flow_separation();
+                match parser.scanner.peek_char() {
+                    Some(',') => {
+                        parser.scanner.next_char();
+                        if parser.scanner.peek_char() == Some('#') {
+                            return Err(Error::new(
+                                ErrorKind::AmbiguityPlainScalar,
+                                "Comment must be preceded by a space after \
+                                 ',' in a flow sequence"
+                                    .to_string(),
+                                parser.scanner.next_pos,
+                                parser.scanner.next_pos,
+                            ));
+                        }
+                        parser.scanner.skip_flow_separation();
+                        if parser.scanner.peek_char() == Some(']') {
+                            parser.scanner.next_char();
+                            parser.push_event(YamlEvent::SequenceEnd(
+                                parser.scanner.done_pos,
+                            ));
+                            parser.pop_state();
+                            return Ok(FrameAction::Done);
+                        }
+                        if parser.scanner.peek_char() == Some(',') {
+                            return Err(Error::new(
+                                ErrorKind::UnfinishedSequenceIndicator,
+                                format!(
+                                    "Expecting an entry after ',' in flow \
+                                     sequence, but got: {:?}",
+                                    parser.scanner.remains()
+                                ),
+                                parser.scanner.next_pos,
+                                parser.scanner.next_pos,
+                            ));
+                        }
+                        self.stage = FlowSequenceStage::NeedEntry;
+                        return Ok(FrameAction::Continue);
+                    }
+                    Some(']') => {
+                        parser.scanner.next_char();
+                        parser.push_event(YamlEvent::SequenceEnd(
+                            parser.scanner.done_pos,
+                        ));
+                        parser.pop_state();
+                        return Ok(FrameAction::Done);
+                    }
+                    Some(c) => {
+                        return Err(Error::new(
+                            ErrorKind::UnfinishedSequenceIndicator,
+                            format!(
+                                "Expecting ',' or ']' in flow sequence, but \
+                                 got '{c}'"
+                            ),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                    None => {
+                        return Err(Error::new(
+                            ErrorKind::UnfinishedSequenceIndicator,
+                            "Unfinished flow sequence".to_string(),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                }
+            }
+            FlowSequenceStage::NeedEntry => {}
+        }
+
         parser.check_flow_line_start()?;
         parser.scanner.skip_flow_separation();
         if parser.scanner.peek_char() == Some(']') {
@@ -997,168 +1913,80 @@ impl FlowSequenceFrame {
             ));
         }
         parser.check_flow_entry_indentation(self.flow_start_line)?;
-        parse_flow_sequence_entry(parser)?;
-        parser.scanner.skip_flow_separation();
-        match parser.scanner.peek_char() {
-            Some(',') => {
-                parser.scanner.next_char();
-                if parser.scanner.peek_char() == Some('#') {
-                    return Err(Error::new(
-                        ErrorKind::AmbiguityPlainScalar,
-                        "Comment must be preceded by a space after ',' in a \
-                         flow sequence"
-                            .to_string(),
-                        parser.scanner.next_pos,
-                        parser.scanner.next_pos,
-                    ));
-                }
-                parser.scanner.skip_flow_separation();
-                if parser.scanner.peek_char() == Some(']') {
-                    parser.scanner.next_char();
-                    parser.push_event(YamlEvent::SequenceEnd(
-                        parser.scanner.done_pos,
-                    ));
-                    parser.pop_state();
-                    return Ok(FrameAction::Done);
-                }
-                if parser.scanner.peek_char() == Some(',') {
-                    return Err(Error::new(
-                        ErrorKind::UnfinishedSequenceIndicator,
-                        format!(
-                            "Expecting an entry after ',' in flow sequence, \
-                             but got: {:?}",
-                            parser.scanner.remains()
-                        ),
-                        parser.scanner.next_pos,
-                        parser.scanner.next_pos,
-                    ));
-                }
-                Ok(FrameAction::Continue)
-            }
-            Some(']') => {
-                parser.scanner.next_char();
-                parser.push_event(YamlEvent::SequenceEnd(
-                    parser.scanner.done_pos,
-                ));
-                parser.pop_state();
-                Ok(FrameAction::Done)
-            }
-            Some(c) => Err(Error::new(
-                ErrorKind::UnfinishedSequenceIndicator,
-                format!("Expecting ',' or ']' in flow sequence, but got '{c}'"),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
-            )),
-            None => Err(Error::new(
-                ErrorKind::UnfinishedSequenceIndicator,
-                "Unfinished flow sequence".to_string(),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
-            )),
-        }
-    }
-}
-
-fn parse_flow_sequence_entry(parser: &mut YamlParser<'_>) -> Result<(), Error> {
-    parser.scanner.skip_flow_separation();
-    if parser.scanner.peek_char() == Some('?')
-        && matches!(
-            parser.scanner.remains().chars().nth(1),
-            None | Some(' ') | Some('\t') | Some('\n') | Some('\r') | Some('#')
-        )
-    {
-        let start_pos = parser.scanner.next_pos;
-        parser.scanner.next_char();
-        parser.push_event(YamlEvent::MapStart(
-            None,
-            None,
-            YamlCollectionStyle::Flow,
-            start_pos,
-        ));
-        parser.scanner.skip_flow_separation();
-        parser.handle_flow_node()?;
-        parser.scanner.skip_flow_separation();
-        if parser.scanner.peek_char() == Some(':') {
+        let explicit = parser.scanner.peek_char() == Some('?')
+            && matches!(
+                parser.scanner.remains().chars().nth(1),
+                None | Some(' ')
+                    | Some('\t')
+                    | Some('\n')
+                    | Some('\r')
+                    | Some('#')
+            );
+        if explicit {
+            let start_pos = parser.scanner.next_pos;
             parser.scanner.next_char();
+            parser.push_event(YamlEvent::MapStart(
+                None,
+                None,
+                YamlCollectionStyle::Flow,
+                start_pos,
+            ));
             parser.scanner.skip_flow_separation();
-            parser.handle_flow_node()?;
-        } else {
-            let pos = parser.scanner.next_pos;
+            self.stage = FlowSequenceStage::AwaitExplicitKey;
+            return Ok(FrameAction::NeedChild(NodeArgs {
+                first_indent_count: 0,
+                rest_indent_count: 0,
+                anchor: None,
+                tag: None,
+                mode: NodeMode::Flow,
+                scalar_start: None,
+                scalar_end: None,
+            }));
+        }
+        if parser.scanner.peek_char() == Some(':')
+            && matches!(
+                parser.scanner.remains().chars().nth(1),
+                None | Some(' ')
+                    | Some('\t')
+                    | Some('\n')
+                    | Some('\r')
+                    | Some('#')
+            )
+        {
+            let start_pos = parser.scanner.next_pos;
+            parser.push_event(YamlEvent::MapStart(
+                None,
+                None,
+                YamlCollectionStyle::Flow,
+                start_pos,
+            ));
             parser.push_event(YamlEvent::Scalar(
                 None,
                 None,
                 String::new(),
                 YamlScalarStyle::Plain,
-                pos,
-                pos,
+                start_pos,
+                start_pos,
             ));
+            parser.scanner.next_char();
+            self.stage = FlowSequenceStage::NeedValue;
+            return Ok(FrameAction::Continue);
         }
-        parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
-        return Ok(());
+        parser.begin_event_capture();
+        self.stage = FlowSequenceStage::AwaitImplicitKey {
+            start_line: parser.scanner.next_pos.line,
+            start_remaining_chars: parser.scanner.remains().chars().count(),
+        };
+        Ok(FrameAction::NeedChild(NodeArgs {
+            first_indent_count: 0,
+            rest_indent_count: 0,
+            anchor: None,
+            tag: None,
+            mode: NodeMode::Flow,
+            scalar_start: None,
+            scalar_end: None,
+        }))
     }
-
-    if parser.scanner.peek_char() == Some(':')
-        && matches!(
-            parser.scanner.remains().chars().nth(1),
-            None | Some(' ') | Some('\t') | Some('\n') | Some('\r') | Some('#')
-        )
-    {
-        let start_pos = parser.scanner.next_pos;
-        parser.push_event(YamlEvent::MapStart(
-            None,
-            None,
-            YamlCollectionStyle::Flow,
-            start_pos,
-        ));
-        parser.push_event(YamlEvent::Scalar(
-            None,
-            None,
-            String::new(),
-            YamlScalarStyle::Plain,
-            start_pos,
-            start_pos,
-        ));
-        parser.scanner.next_char();
-        parser.handle_flow_node()?;
-        parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
-        return Ok(());
-    }
-
-    parser.begin_event_capture();
-    let key_start_line = parser.scanner.next_pos.line;
-    let key_start_remains = parser.scanner.remains();
-    parser.handle_flow_node()?;
-    parser.scanner.skip_flow_separation();
-    if parser.scanner.peek_char() == Some(':') {
-        if parser.scanner.next_pos.line != key_start_line {
-            parser.end_event_capture();
-            return Err(Error::new(
-                ErrorKind::InvalidImplicitKey,
-                "Implicit mapping key must be contained in a single line"
-                    .to_string(),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
-            ));
-        }
-        parser.check_implicit_key_length(
-            parser.consumed_chars_since(key_start_remains),
-        )?;
-        let key_events = parser.end_event_capture();
-        parser.push_event(YamlEvent::MapStart(
-            None,
-            None,
-            YamlCollectionStyle::Flow,
-            parser.scanner.next_pos,
-        ));
-        parser.emit_events(key_events);
-        parser.scanner.next_char();
-        parser.handle_flow_node()?;
-        parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
-    } else {
-        let key_events = parser.end_event_capture();
-        parser.emit_events(key_events);
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -1167,6 +1995,19 @@ struct FlowMapFrame {
     tag: Option<String>,
     started: bool,
     flow_start_line: usize,
+    stage: FlowMapStage,
+}
+
+#[derive(Debug)]
+enum FlowMapStage {
+    NeedKey,
+    AwaitKey {
+        implicit: bool,
+        start_remaining_chars: usize,
+    },
+    NeedValue,
+    AwaitValue,
+    AfterEntry,
 }
 
 impl FlowMapFrame {
@@ -1176,6 +2017,7 @@ impl FlowMapFrame {
             tag,
             started: false,
             flow_start_line: 0,
+            stage: FlowMapStage::NeedKey,
         }
     }
 
@@ -1199,6 +2041,140 @@ impl FlowMapFrame {
             return Ok(FrameAction::Continue);
         }
 
+        match self.stage {
+            FlowMapStage::AwaitKey {
+                implicit,
+                start_remaining_chars,
+            } => {
+                parser.scanner.skip_flow_separation();
+                if parser.scanner.peek_char() == Some(':') {
+                    if implicit {
+                        parser.check_implicit_key_length(
+                            start_remaining_chars.saturating_sub(
+                                parser.scanner.remains().chars().count(),
+                            ),
+                        )?;
+                    }
+                    parser.scanner.next_char();
+                    self.stage = FlowMapStage::NeedValue;
+                } else {
+                    let pos = parser.scanner.next_pos;
+                    parser.push_event(YamlEvent::Scalar(
+                        None,
+                        None,
+                        String::new(),
+                        YamlScalarStyle::Plain,
+                        pos,
+                        pos,
+                    ));
+                    self.stage = FlowMapStage::AfterEntry;
+                }
+                return Ok(FrameAction::Continue);
+            }
+            FlowMapStage::AwaitValue => {
+                self.stage = FlowMapStage::AfterEntry;
+                return Ok(FrameAction::Continue);
+            }
+            FlowMapStage::NeedValue => {
+                parser.scanner.skip_flow_separation();
+                if matches!(
+                    parser.scanner.peek_char(),
+                    Some(',') | Some('}') | Some(']') | None
+                ) {
+                    let pos = parser.scanner.next_pos;
+                    parser.push_event(YamlEvent::Scalar(
+                        None,
+                        None,
+                        String::new(),
+                        YamlScalarStyle::Plain,
+                        pos,
+                        pos,
+                    ));
+                    self.stage = FlowMapStage::AfterEntry;
+                    return Ok(FrameAction::Continue);
+                }
+                self.stage = FlowMapStage::AwaitValue;
+                return Ok(FrameAction::NeedChild(NodeArgs {
+                    first_indent_count: 0,
+                    rest_indent_count: 0,
+                    anchor: None,
+                    tag: None,
+                    mode: NodeMode::Flow,
+                    scalar_start: None,
+                    scalar_end: None,
+                }));
+            }
+            FlowMapStage::AfterEntry => {
+                parser.scanner.skip_flow_separation();
+                match parser.scanner.peek_char() {
+                    Some(',') => {
+                        parser.scanner.next_char();
+                        if parser.scanner.peek_char() == Some('#') {
+                            return Err(Error::new(
+                                ErrorKind::AmbiguityPlainScalar,
+                                "Comment must be preceded by a space after \
+                                 ',' in a flow mapping"
+                                    .to_string(),
+                                parser.scanner.next_pos,
+                                parser.scanner.next_pos,
+                            ));
+                        }
+                        parser.scanner.skip_flow_separation();
+                        if parser.scanner.peek_char() == Some('}') {
+                            parser.scanner.next_char();
+                            parser.push_event(YamlEvent::MapEnd(
+                                parser.scanner.done_pos,
+                            ));
+                            parser.pop_state();
+                            return Ok(FrameAction::Done);
+                        }
+                        if parser.scanner.peek_char() == Some(',') {
+                            return Err(Error::new(
+                                ErrorKind::UnfinishedMapIndicator,
+                                format!(
+                                    "Expecting a key after ',' in flow \
+                                     mapping, but got: {:?}",
+                                    parser.scanner.remains()
+                                ),
+                                parser.scanner.next_pos,
+                                parser.scanner.next_pos,
+                            ));
+                        }
+                        self.stage = FlowMapStage::NeedKey;
+                        return Ok(FrameAction::Continue);
+                    }
+                    Some('}') => {
+                        parser.scanner.next_char();
+                        parser.push_event(YamlEvent::MapEnd(
+                            parser.scanner.done_pos,
+                        ));
+                        parser.pop_state();
+                        return Ok(FrameAction::Done);
+                    }
+                    Some(c) => {
+                        return Err(Error::new(
+                            ErrorKind::UnfinishedMapIndicator,
+                            format!(
+                                "Expecting ',' or '}}' in flow mapping, but \
+                                 got '{c}'"
+                            ),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                    None => {
+                        return Err(Error::new(
+                            ErrorKind::UnfinishedMapIndicator,
+                            "Unfinished flow mapping".to_string(),
+                            parser.scanner.next_pos,
+                            parser.scanner.next_pos,
+                        ));
+                    }
+                }
+            }
+            FlowMapStage::NeedKey => {}
+        }
+
         parser.scanner.skip_flow_separation();
         if parser.scanner.peek_char() == Some('}') {
             parser.scanner.next_char();
@@ -1208,70 +2184,8 @@ impl FlowMapFrame {
         }
         parser.check_flow_entry_indentation(self.flow_start_line)?;
         parser.check_flow_line_start()?;
-        parse_flow_map_entry(parser)?;
-        parser.scanner.skip_flow_separation();
-        match parser.scanner.peek_char() {
-            Some(',') => {
-                parser.scanner.next_char();
-                if parser.scanner.peek_char() == Some('#') {
-                    return Err(Error::new(
-                        ErrorKind::AmbiguityPlainScalar,
-                        "Comment must be preceded by a space after ',' in a \
-                         flow mapping"
-                            .to_string(),
-                        parser.scanner.next_pos,
-                        parser.scanner.next_pos,
-                    ));
-                }
-                parser.scanner.skip_flow_separation();
-                if parser.scanner.peek_char() == Some('}') {
-                    parser.scanner.next_char();
-                    parser
-                        .push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
-                    parser.pop_state();
-                    return Ok(FrameAction::Done);
-                }
-                if parser.scanner.peek_char() == Some(',') {
-                    return Err(Error::new(
-                        ErrorKind::UnfinishedMapIndicator,
-                        format!(
-                            "Expecting a key after ',' in flow mapping, but \
-                             got: {:?}",
-                            parser.scanner.remains()
-                        ),
-                        parser.scanner.next_pos,
-                        parser.scanner.next_pos,
-                    ));
-                }
-                Ok(FrameAction::Continue)
-            }
-            Some('}') => {
-                parser.scanner.next_char();
-                parser.push_event(YamlEvent::MapEnd(parser.scanner.done_pos));
-                parser.pop_state();
-                Ok(FrameAction::Done)
-            }
-            Some(c) => Err(Error::new(
-                ErrorKind::UnfinishedMapIndicator,
-                format!("Expecting ',' or '}}' in flow mapping, but got '{c}'"),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
-            )),
-            None => Err(Error::new(
-                ErrorKind::UnfinishedMapIndicator,
-                "Unfinished flow mapping".to_string(),
-                parser.scanner.next_pos,
-                parser.scanner.next_pos,
-            )),
-        }
-    }
-}
-
-fn parse_flow_map_entry(parser: &mut YamlParser<'_>) -> Result<(), Error> {
-    let key_start_remains = parser.scanner.remains();
-    let mut implicit_key = true;
-    match parser.scanner.peek_char() {
-        Some(':') => {
+        let start_remaining_chars = parser.scanner.remains().chars().count();
+        if parser.scanner.peek_char() == Some(':') {
             let pos = parser.scanner.next_pos;
             parser.push_event(YamlEvent::Scalar(
                 None,
@@ -1281,35 +2195,24 @@ fn parse_flow_map_entry(parser: &mut YamlParser<'_>) -> Result<(), Error> {
                 pos,
                 pos,
             ));
+            parser.scanner.next_char();
+            self.stage = FlowMapStage::NeedValue;
+            return Ok(FrameAction::Continue);
         }
-        Some('?')
-            if matches!(
+        let explicit = parser.scanner.peek_char() == Some('?')
+            && matches!(
                 parser.scanner.remains().chars().nth(1),
                 None | Some(' ')
                     | Some('\t')
                     | Some('\n')
                     | Some('\r')
                     | Some('#')
-            ) =>
-        {
-            implicit_key = false;
+            );
+        if explicit {
             parser.scanner.next_char();
             parser.scanner.skip_flow_separation();
-            if parser.scanner.peek_char() == Some(':') {
-                let pos = parser.scanner.next_pos;
-                parser.push_event(YamlEvent::Scalar(
-                    None,
-                    None,
-                    String::new(),
-                    YamlScalarStyle::Plain,
-                    pos,
-                    pos,
-                ));
-            } else {
-                parser.handle_flow_node()?;
-            }
         }
-        Some(',') => {
+        if parser.scanner.peek_char() == Some(',') {
             return Err(Error::new(
                 ErrorKind::UnfinishedMapIndicator,
                 "A flow mapping entry may not start with ','".to_string(),
@@ -1317,30 +2220,20 @@ fn parse_flow_map_entry(parser: &mut YamlParser<'_>) -> Result<(), Error> {
                 parser.scanner.next_pos,
             ));
         }
-        _ => parser.handle_flow_node()?,
+        self.stage = FlowMapStage::AwaitKey {
+            implicit: !explicit,
+            start_remaining_chars,
+        };
+        Ok(FrameAction::NeedChild(NodeArgs {
+            first_indent_count: 0,
+            rest_indent_count: 0,
+            anchor: None,
+            tag: None,
+            mode: NodeMode::Flow,
+            scalar_start: None,
+            scalar_end: None,
+        }))
     }
-    parser.scanner.skip_flow_separation();
-    if parser.scanner.peek_char() == Some(':') {
-        if implicit_key {
-            parser.check_implicit_key_length(
-                parser.consumed_chars_since(key_start_remains),
-            )?;
-        }
-        parser.scanner.next_char();
-        parser.scanner.skip_flow_separation();
-        parser.handle_flow_node()?;
-    } else {
-        let pos = parser.scanner.next_pos;
-        parser.push_event(YamlEvent::Scalar(
-            None,
-            None,
-            String::new(),
-            YamlScalarStyle::Plain,
-            pos,
-            pos,
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1381,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn recursive_fallback_matches_batch_parser() {
+    fn batch_parser_parity_for_compact_nodes() {
         assert_event_parity("a: 1\nb: [two, three]\n");
         assert_event_parity("{a: 1, b: [2, 3]}\n");
         assert_event_parity("- key: value\n  other: 2\n");
@@ -1396,6 +2289,11 @@ mod tests {
         assert_event_parity("map:\n  nested:\n    value: 3\n");
         assert_event_parity("\"quoted\": 1\nnext: 2\n");
         assert_event_parity("a: 1\n? [complex, key]\n: value\n");
+        assert_event_parity("&a a: &b b\n*b : *a\n");
+        assert_event_parity("-\n  &a : a\n  b: &b\n");
+        assert_event_parity("top3:\n  &k3 key3: three\n");
+        assert_event_parity("!!str &a1 \"foo\":\n  !!str bar\n&a2 baz : *a1\n");
+        assert_event_parity("? ? \n  : x\n:\n");
     }
 
     #[test]
@@ -1478,6 +2376,61 @@ mod tests {
     }
 
     #[test]
+    fn starts_yielding_before_property_decorated_node_is_parsed() {
+        let input = "&anchor [one, two, three, four]\n";
+        let mut parser =
+            StreamingParser::new(input, MAX_NESTING_DEPTH).unwrap();
+        assert_eq!(parser.next_event().unwrap(), Some(YamlEvent::StreamStart));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::DocumentStart(..))
+        ));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::SequenceStart(..))
+        ));
+        assert!(parser.parser.scanner.offset() < input.len());
+    }
+
+    #[test]
+    fn starts_yielding_before_complex_block_map_key_is_parsed() {
+        let input = "[one, two]: value\n";
+        let mut parser =
+            StreamingParser::new(input, MAX_NESTING_DEPTH).unwrap();
+        assert_eq!(parser.next_event().unwrap(), Some(YamlEvent::StreamStart));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::DocumentStart(..))
+        ));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::MapStart(..))
+        ));
+        assert!(parser.parser.scanner.offset() < input.len());
+    }
+
+    #[test]
+    fn starts_yielding_before_nested_flow_map_is_parsed() {
+        let input = "[{a: 1}, {b: 2}]\n";
+        let mut parser =
+            StreamingParser::new(input, MAX_NESTING_DEPTH).unwrap();
+        assert_eq!(parser.next_event().unwrap(), Some(YamlEvent::StreamStart));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::DocumentStart(..))
+        ));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::SequenceStart(..))
+        ));
+        assert!(matches!(
+            parser.next_event().unwrap(),
+            Some(YamlEvent::MapStart(..))
+        ));
+        assert!(parser.parser.scanner.offset() < input.len());
+    }
+
+    #[test]
     fn later_document_invalid_character_does_not_poison_first_document() {
         let input = "---\nok: true\n---\nbad: \0\n";
         let mut parser =
@@ -1551,8 +2504,8 @@ mod tests {
                     assert_eq!(
                         actual.kind(),
                         expected.kind(),
-                        "{}",
-                        path.display()
+                        "{}: batch={expected:?} streaming={actual:?}",
+                        path.display(),
                     )
                 }
                 (expected, actual) => panic!(

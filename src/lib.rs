@@ -5,7 +5,7 @@
 //! A pure-Rust YAML serializer and deserializer implementing the
 //! [`serde`](https://serde.rs) traits. Single-document APIs target
 //! `serde_yaml` compatibility; incremental multi-document parsing uses
-//! [`StreamDeserializer`].
+//! [`BorrowedDeserializer`].
 //!
 //! # Examples
 //!
@@ -42,17 +42,17 @@
 //! ```
 //!
 //! Multi-document streams are parsed incrementally with
-//! [`StreamDeserializer`] and dumped with [`Serializer`]. The older
-//! [`Deserializer`] iterator remains available for compatibility. The
-//! single-document helpers ([`from_str`], [`from_reader`],
-//! [`to_string`]) reject a stream with more than one document.
+//! [`BorrowedDeserializer`] and [`ReaderDeserializer`], and dumped with
+//! [`Serializer`]. The single-document helpers ([`from_str`],
+//! [`from_reader`], [`to_string`]) reject a stream with more than one
+//! document.
 //!
 //! ```
-//! use rmsd_yaml::{StreamDeserializer, Value};
+//! use rmsd_yaml::{BorrowedDeserializer, Value};
 //! use serde::Deserialize;
 //!
 //! let mut documents =
-//!     StreamDeserializer::from_str("---\na: 1\n---\na: 2\n")?;
+//!     BorrowedDeserializer::from_str("---\na: 1\n---\na: 2\n")?;
 //! let first = Value::deserialize(documents.next_document()?.unwrap())?;
 //! let second = Value::deserialize(documents.next_document()?.unwrap())?;
 //! assert!(documents.next_document()?.is_none());
@@ -100,8 +100,8 @@ pub use self::{
         Serializer, YamlSerializeOption, YamlSerializer, to_string,
         to_string_with_opt, to_writer, to_writer_with_opt,
     },
-    stream::{Deserializer, DocumentDeserializer},
-    stream_lending::{StreamDeserializer, StreamDocumentDeserializer},
+    stream::{DocumentDeserializer, ReaderDeserializer},
+    stream_lending::{BorrowedDeserializer, BorrowedDocumentDeserializer},
     value::{Value, ValueData, ValueMeta},
 };
 pub(crate) use self::{

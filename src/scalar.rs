@@ -480,6 +480,7 @@ impl<'a> YamlParser<'a> {
         }
         let value = flow_folding(ret);
         if self.cur_state().is_block_map_key()
+            && !self.in_explicit_key
             && start_pos.line != self.scanner.done_pos.line
         {
             // An implicit mapping key must be contained in a single
@@ -756,6 +757,7 @@ impl<'a> YamlParser<'a> {
             ));
         }
         if self.cur_state().is_block_map_key()
+            && !self.in_explicit_key
             && start_pos.line != self.scanner.done_pos.line
         {
             // An implicit mapping key must be contained in a single
@@ -899,7 +901,7 @@ impl<'a> YamlParser<'a> {
             }
 
             let code = strip_inline_comment(line);
-            if !self.cur_state().is_block_map_key()
+            if (!self.cur_state().is_block_map_key() || self.in_explicit_key)
                 && find_key_value_separator(code).is_some()
             {
                 if code.trim_start_matches(' ').starts_with(':') {
@@ -939,7 +941,7 @@ impl<'a> YamlParser<'a> {
             //      Comments are a presentation detail and must not be
             //      used to convey content information.
             let mut scalar_ends_after_comment = false;
-            if !self.cur_state().is_block_map_key()
+            if (!self.cur_state().is_block_map_key() || self.in_explicit_key)
                 && let Some(comment_offset) = find_comment_start(line)
             {
                 line = &line[..comment_offset];
@@ -953,7 +955,9 @@ impl<'a> YamlParser<'a> {
             // portion matters for validation: the value after `: `
             // may legitimately contain flow indicators (e.g.
             // `a: {x: 1}`).
-            let validation_line = if self.cur_state().is_block_map_key() {
+            let validation_line = if self.cur_state().is_block_map_key()
+                && !self.in_explicit_key
+            {
                 if let Some(offset) = find_key_value_separator(line) {
                     &line[..offset]
                 } else if let Some(stripped) = line.strip_suffix(':') {
@@ -966,7 +970,7 @@ impl<'a> YamlParser<'a> {
             };
             self.validate_plain_scalar(validation_line, first_line, line)?;
 
-            if self.cur_state().is_block_map_key() {
+            if self.cur_state().is_block_map_key() && !self.in_explicit_key {
                 // YAML 1.2.2 SPEC, 7.3.3. Plain Style:
                 //      Plain scalars are further restricted to a single line
                 //      when contained inside an implicit key.

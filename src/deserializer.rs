@@ -35,7 +35,8 @@ pub struct YamlParseOption {
     /// 100,000.
     pub max_nodes: usize,
     /// Maximum number of bytes [`from_reader_with_opt`] will read from
-    /// the stream before giving up with `ErrorKind::InputTooLarge`, or
+    /// the stream in total before giving up with
+    /// `ErrorKind::InputTooLarge`, or
     /// `0` for no limit. Default is 0 (no limit, matching
     /// `from_reader`'s historical behavior). Has no effect on
     /// [`from_str_with_opt`], whose input is already fully in memory
@@ -181,7 +182,7 @@ pub fn from_str_with_opt<'a, T>(
 where
     T: Deserialize<'a>,
 {
-    let mut stream = crate::StreamDeserializer::from_str_with_opt(s, option)?;
+    let mut stream = crate::BorrowedDeserializer::from_str_with_opt(s, option)?;
     let Some(document) = stream.next_document()? else {
         return T::deserialize(&mut YamlDeserializer {
             parsed: Value::default(),
@@ -232,12 +233,13 @@ where
 
 /// Deserialize an instance of type `T` from an I/O stream of YAML.
 ///
-/// Mirrors `serde_yaml::from_reader`. `rdr` is buffered into memory in
-/// full before parsing starts, with no size limit by default: when
-/// reading from an untrusted, size-unbounded source (e.g. a network
-/// socket), either wrap `rdr` in [`Read::take`](std::io::Read::take)
-/// yourself, or use [`from_reader_with_opt`] with
-/// `YamlParseOption::max_input_bytes` set.
+/// Mirrors `serde_yaml::from_reader`. Input is read incrementally and
+/// only the current document is retained. There is no size limit by
+/// default: when reading from an untrusted, size-unbounded source
+/// (e.g. a network socket), either wrap `rdr` in
+/// [`Read::take`](std::io::Read::take) yourself, or use
+/// [`from_reader_with_opt`] with `YamlParseOption::max_input_bytes`
+/// set.
 pub fn from_reader<R, T>(rdr: R) -> Result<T, Error>
 where
     R: std::io::Read,
@@ -269,9 +271,24 @@ where
     R: std::io::Read,
     T: serde::de::DeserializeOwned,
 {
-    T::deserialize(crate::stream::Deserializer::from_reader_with_opt(
-        rdr, option,
-    ))
+    let mut stream =
+        crate::ReaderDeserializer::from_reader_with_opt(rdr, option)?;
+    let Some(document) = stream.next_document()? else {
+        return T::deserialize(&mut YamlDeserializer {
+            parsed: Value::default(),
+            path: String::new(),
+        });
+    };
+    let value = T::deserialize(document)?;
+    if stream.next_document()?.is_some() {
+        return Err(Error::new(
+            ErrorKind::NoSupportMultipleDocuments,
+            "No support of multiple YAML documents".to_string(),
+            YamlPosition::default(),
+            YamlPosition::default(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Read `rdr` to a `String`, capped at `max_input_bytes` (or
@@ -301,11 +318,12 @@ pub(crate) fn read_to_string_with_limit(
         }
     }
     String::from_utf8(content).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
+        Error::new(
+            ErrorKind::InvalidUtf8,
+            "stream did not contain valid UTF-8".to_string(),
+            YamlPosition::EOF,
+            YamlPosition::EOF,
         )
-        .into()
     })
 }
 

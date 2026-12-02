@@ -11,12 +11,13 @@ use std::io::Read;
 use serde::de::{self, Visitor};
 
 use crate::{
-    Error, YamlEvent, YamlParseOption, YamlParser, YamlPosition,
+    Error, ErrorKind, YamlEvent, YamlParseOption, YamlParser, YamlPosition,
     YamlScalarStyle, compose::MAX_COMPOSED_NODES, event_de::EventDeserializer,
-    parser::MAX_NESTING_DEPTH,
+    parser::MAX_NESTING_DEPTH, parser_stream::parse_first_document,
 };
 
 #[derive(Debug)]
+#[allow(dead_code)]
 enum Source<'a> {
     Borrowed(&'a str),
     Owned(String),
@@ -32,23 +33,6 @@ impl Source<'_> {
 }
 
 /// A lazy iterator over the documents of a YAML stream.
-///
-/// ```rust
-/// use rmsd_yaml::Deserializer;
-/// use serde::Deserialize;
-///
-/// let input = "---\nname: first\n---\nname: second\n";
-/// let names: Vec<String> = Deserializer::from_str(input)
-///     .map(|document| {
-///         #[derive(Deserialize)]
-///         struct Doc {
-///             name: String,
-///         }
-///         Doc::deserialize(document).unwrap().name
-///     })
-///     .collect();
-/// assert_eq!(names, ["first", "second"]);
-/// ```
 #[derive(Debug)]
 pub struct Deserializer<'a> {
     source: Source<'a>,
@@ -64,6 +48,144 @@ pub struct Deserializer<'a> {
     done: bool,
 }
 
+/// A multi-document deserializer over input read from a
+/// [`std::io::Read`] source.
+///
+/// Reader documents are owned because consumed source bytes are
+/// compacted after each document.
+pub struct ReaderDeserializer<R> {
+    reader: R,
+    input: Vec<u8>,
+    option: YamlParseOption,
+    start_line: usize,
+    eof: bool,
+    total_read: usize,
+}
+
+impl<R> ReaderDeserializer<R>
+where
+    R: Read,
+{
+    pub fn from_reader(reader: R) -> Result<Self, Error>
+    where
+        R: Read,
+    {
+        Self::from_reader_with_opt(reader, YamlParseOption::default())
+    }
+
+    pub fn from_reader_with_opt(
+        reader: R,
+        option: YamlParseOption,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            reader,
+            input: Vec::new(),
+            option,
+            start_line: 1,
+            eof: false,
+            total_read: 0,
+        })
+    }
+
+    fn fill(&mut self) -> Result<bool, Error> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut chunk = [0u8; 8192];
+        let read = self.reader.read(&mut chunk)?;
+        if read == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        self.total_read = self.total_read.saturating_add(read);
+        if self.option.max_input_bytes != 0
+            && self.total_read > self.option.max_input_bytes
+        {
+            return Err(Error::new(
+                ErrorKind::InputTooLarge,
+                format!(
+                    "YAML input exceeds the maximum supported size of {} bytes",
+                    self.option.max_input_bytes
+                ),
+                YamlPosition::EOF,
+                YamlPosition::EOF,
+            ));
+        }
+        self.input.extend_from_slice(&chunk[..read]);
+        Ok(true)
+    }
+
+    pub fn next_document(
+        &mut self,
+    ) -> Result<Option<DocumentDeserializer>, Error> {
+        loop {
+            let parsed = {
+                let text = match std::str::from_utf8(&self.input) {
+                    Ok(text) => text,
+                    Err(error) if error.error_len().is_none() && !self.eof => {
+                        self.fill()?;
+                        continue;
+                    }
+                    Err(_) => {
+                        self.input.clear();
+                        return Err(Error::new(
+                            ErrorKind::InvalidUtf8,
+                            "stream did not contain valid UTF-8".to_string(),
+                            YamlPosition::EOF,
+                            YamlPosition::EOF,
+                        ));
+                    }
+                };
+                match parse_first_document(
+                    text,
+                    self.option.max_depth,
+                    self.start_line,
+                ) {
+                    Ok(Some(parsed)) => Some((
+                        DocumentDeserializer::from_events(
+                            parsed.events,
+                            self.option.max_depth,
+                            self.option.max_nodes,
+                        ),
+                        parsed.consumed,
+                        parsed.terminated,
+                        parsed.next_line,
+                    )),
+                    Ok(None) => None,
+                    Err(_) if !self.eof => {
+                        self.fill()?;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error);
+                    }
+                }
+            };
+            if let Some((document, consumed, terminated, next_line)) = parsed {
+                let has_error = document.error_ref().is_some();
+                let complete = self.eof
+                    || (!has_error
+                        && (terminated || consumed < self.input.len()));
+                if !complete {
+                    self.fill()?;
+                    continue;
+                }
+                self.input.drain(..consumed);
+                self.start_line = next_line;
+                if let Some(error) = document.error_ref() {
+                    return Err(error.clone());
+                }
+                return Ok(Some(document));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+    }
+}
+
+#[allow(dead_code)]
 impl<'a> Deserializer<'a> {
     /// Create a stream deserializer over `input` with default resource
     /// limits.
@@ -342,7 +464,7 @@ impl Iterator for Deserializer<'_> {
     }
 }
 
-/// A single document from a [`Deserializer`] stream.
+/// A single document from a reader or borrowed deserializer stream.
 ///
 /// A document that failed to parse carries its error and returns it
 /// from every `serde::Deserializer` method, so the failure surfaces

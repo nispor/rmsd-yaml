@@ -5,6 +5,7 @@ use std::str::FromStr;
 use crate::YamlPosition;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[non_exhaustive]
 pub enum ErrorKind {
     #[default]
     Bug,
@@ -99,6 +100,10 @@ pub enum ErrorKind {
     /// adversarial or size-unbounded reader (e.g. a network socket)
     /// forcing an unbounded allocation before parsing even starts.
     InputTooLarge,
+    /// The underlying reader returned an I/O error.
+    Io,
+    /// Reader input was not valid UTF-8.
+    InvalidUtf8,
     /// Error raised through `serde::de::Error::custom()` /
     /// `serde::ser::Error::custom()`, covering both serde's own
     /// built-in messages (e.g. "invalid type: ...") and messages
@@ -153,6 +158,8 @@ impl std::fmt::Display for ErrorKind {
                     "alias_expansion_limit_exceeded",
                 Self::DuplicateMapKey => "duplicate_map_key",
                 Self::InputTooLarge => "input_too_large",
+                Self::Io => "io",
+                Self::InvalidUtf8 => "invalid_utf8",
                 Self::Custom => "custom",
             }
         )
@@ -264,7 +271,7 @@ impl From<&str> for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self {
-            kind: ErrorKind::Bug,
+            kind: ErrorKind::Io,
             msg: e.to_string(),
             ..Default::default()
         }

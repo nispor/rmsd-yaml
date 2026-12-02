@@ -250,8 +250,9 @@ impl<'a> EventCursor<'a> {
 }
 
 #[derive(Clone)]
-pub(crate) struct StreamEventDeserializer<'a> {
-    cursor: EventCursor<'a>,
+pub(crate) struct StreamEventDeserializer<'src, 'de> {
+    cursor: EventCursor<'src>,
+    source: &'de str,
     depth: usize,
     path: String,
     remaining_nodes: Rc<Cell<usize>>,
@@ -260,14 +261,16 @@ pub(crate) struct StreamEventDeserializer<'a> {
     suppress_current_tag: bool,
 }
 
-impl<'a> StreamEventDeserializer<'a> {
+impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
     pub(crate) fn new(
-        cursor: EventCursor<'a>,
+        cursor: EventCursor<'src>,
+        source: &'de str,
         max_depth: usize,
         max_nodes: usize,
     ) -> Self {
         Self {
             cursor,
+            source,
             depth: 0,
             path: String::new(),
             remaining_nodes: Rc::new(Cell::new(max_nodes)),
@@ -280,6 +283,7 @@ impl<'a> StreamEventDeserializer<'a> {
     fn child(&self) -> Self {
         Self {
             cursor: self.cursor.clone(),
+            source: self.source,
             depth: self.depth,
             path: self.path.clone(),
             remaining_nodes: Rc::clone(&self.remaining_nodes),
@@ -291,11 +295,12 @@ impl<'a> StreamEventDeserializer<'a> {
 
     fn with_cursor(
         &self,
-        cursor: EventCursor<'a>,
+        cursor: EventCursor<'src>,
         suppress_current_tag: bool,
     ) -> Self {
         Self {
             cursor,
+            source: self.source,
             depth: self.depth,
             path: self.path.clone(),
             remaining_nodes: Rc::clone(&self.remaining_nodes),
@@ -332,6 +337,43 @@ impl<'a> StreamEventDeserializer<'a> {
             .as_deref()
             .map(Self::event_start)
             .unwrap_or(YamlPosition::EOF))
+    }
+
+    fn direct_borrowed_scalar(&self) -> Result<Option<&'de str>, Error> {
+        let Some(event) = self.peek()? else {
+            return Ok(None);
+        };
+        let YamlEvent::Scalar(anchor, _, value, style, start, _) =
+            event.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Some(offset) = byte_offset_at(self.source, *start) else {
+            return Ok(None);
+        };
+        let remaining = &self.source[offset..];
+        if remaining.starts_with(value.as_str()) {
+            return Ok(Some(&remaining[..value.len()]));
+        }
+        let candidate = match style {
+            YamlScalarStyle::Plain => Some(remaining),
+            YamlScalarStyle::SingleQuoted => remaining.strip_prefix('\''),
+            YamlScalarStyle::DoubleQuoted => remaining.strip_prefix('"'),
+            YamlScalarStyle::Literal | YamlScalarStyle::Folded => None,
+        };
+        if let Some(candidate) = candidate
+            && candidate.starts_with(value.as_str())
+        {
+            return Ok(Some(&candidate[..value.len()]));
+        }
+        if anchor.is_some() {
+            let line_end =
+                remaining.find(['\r', '\n']).unwrap_or(remaining.len());
+            if let Some(found) = remaining[..line_end].find(value.as_str()) {
+                return Ok(Some(&remaining[found..found + value.len()]));
+            }
+        }
+        Ok(None)
     }
 
     fn check_event(&self) -> Result<Rc<YamlEvent>, Error> {
@@ -488,7 +530,7 @@ impl<'a> StreamEventDeserializer<'a> {
         Ok(value)
     }
 
-    fn invalid_type_error<'de, V>(
+    fn invalid_type_error<V>(
         kind: ErrorKind,
         visitor: &V,
         value: &Value,
@@ -506,7 +548,7 @@ impl<'a> StreamEventDeserializer<'a> {
         )
     }
 
-    fn deserialize_any_scalar<'de, V>(
+    fn deserialize_any_scalar<V>(
         &mut self,
         event: Rc<YamlEvent>,
         visitor: V,
@@ -624,7 +666,9 @@ macro_rules! stream_deserialize_scalar {
     };
 }
 
-impl<'de, 'src> de::Deserializer<'de> for &mut StreamEventDeserializer<'src> {
+impl<'de, 'src> de::Deserializer<'de>
+    for &mut StreamEventDeserializer<'src, 'de>
+{
     type Error = Error;
 
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Error>
@@ -677,6 +721,20 @@ impl<'de, 'src> de::Deserializer<'de> for &mut StreamEventDeserializer<'src> {
     where
         V: Visitor<'de>,
     {
+        let event = self.check_event()?;
+        if let YamlEvent::Alias(name, pos) = event.as_ref() {
+            let mut child =
+                self.with_cursor(self.cursor.alias_cursor(name, *pos)?, false);
+            let result = child.deserialize_str(visitor)?;
+            self.advance()?;
+            return Ok(result);
+        }
+        if let Some(borrowed) = self.direct_borrowed_scalar()? {
+            let event = self.check_event()?;
+            self.charge_node(&event)?;
+            self.advance()?;
+            return visitor.visit_borrowed_str(borrowed);
+        }
         let value = self.take_scalar("a string")?;
         visitor.visit_str(value.as_str()?)
     }
@@ -979,14 +1037,14 @@ impl<'de, 'src> de::Deserializer<'de> for &mut StreamEventDeserializer<'src> {
     }
 }
 
-struct StreamSeqAccess<'a> {
-    cursor: StreamEventDeserializer<'a>,
+struct StreamSeqAccess<'src, 'de> {
+    cursor: StreamEventDeserializer<'src, 'de>,
     path: String,
     index: usize,
     empty: bool,
 }
 
-impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src> {
+impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src, 'de> {
     type Error = Error;
 
     fn next_element_seed<K>(
@@ -1034,15 +1092,15 @@ impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src> {
     }
 }
 
-struct StreamMapAccess<'a> {
-    cursor: StreamEventDeserializer<'a>,
+struct StreamMapAccess<'src, 'de> {
+    cursor: StreamEventDeserializer<'src, 'de>,
     path: String,
     current_key_path: Option<String>,
     empty: bool,
 }
 
-impl<'a> StreamMapAccess<'a> {
-    fn key_text(cursor: &StreamEventDeserializer<'a>) -> Option<String> {
+impl<'src, 'de> StreamMapAccess<'src, 'de> {
+    fn key_text(cursor: &StreamEventDeserializer<'src, 'de>) -> Option<String> {
         match cursor.peek().ok()??.as_ref() {
             YamlEvent::Scalar(_, _, value, ..) => Some(value.clone()),
             YamlEvent::Alias(name, pos) => {
@@ -1060,7 +1118,7 @@ impl<'a> StreamMapAccess<'a> {
     }
 }
 
-impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src> {
+impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src, 'de> {
     type Error = Error;
 
     fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Error>
@@ -1141,15 +1199,42 @@ impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src> {
     }
 }
 
-struct StreamEnumAccess<'a> {
-    base: StreamEventDeserializer<'a>,
+fn byte_offset_at(input: &str, position: YamlPosition) -> Option<usize> {
+    if position.line == 0 || position.column == 0 {
+        return None;
+    }
+    let mut line = 1usize;
+    let mut column = 1usize;
+    let mut chars = input.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        if line == position.line && column == position.column {
+            return Some(offset);
+        }
+        if ch == '\r' {
+            if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                chars.next();
+            }
+            line += 1;
+            column = 1;
+        } else if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line == position.line && column == position.column).then_some(input.len())
+}
+
+struct StreamEnumAccess<'src, 'de> {
+    base: StreamEventDeserializer<'src, 'de>,
     events: Rc<[Rc<YamlEvent>]>,
     tag_name: Option<String>,
 }
 
-impl<'a> StreamEnumAccess<'a> {
+impl<'src, 'de> StreamEnumAccess<'src, 'de> {
     fn new(
-        base: StreamEventDeserializer<'a>,
+        base: StreamEventDeserializer<'src, 'de>,
         events: Rc<[Rc<YamlEvent>]>,
         tag_name: Option<String>,
     ) -> Self {
@@ -1160,7 +1245,7 @@ impl<'a> StreamEnumAccess<'a> {
         }
     }
 
-    fn fresh(&self) -> StreamEventDeserializer<'a> {
+    fn fresh(&self) -> StreamEventDeserializer<'src, 'de> {
         let cursor = self
             .base
             .cursor
@@ -1169,7 +1254,7 @@ impl<'a> StreamEnumAccess<'a> {
     }
 }
 
-impl<'de, 'src> de::EnumAccess<'de> for StreamEnumAccess<'src> {
+impl<'de, 'src> de::EnumAccess<'de> for StreamEnumAccess<'src, 'de> {
     type Error = Error;
     type Variant = Self;
 
@@ -1191,7 +1276,7 @@ impl<'de, 'src> de::EnumAccess<'de> for StreamEnumAccess<'src> {
     }
 }
 
-impl<'de, 'src> VariantAccess<'de> for StreamEnumAccess<'src> {
+impl<'de, 'src> VariantAccess<'de> for StreamEnumAccess<'src, 'de> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<(), Error> {
