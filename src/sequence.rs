@@ -450,7 +450,7 @@ impl<'a> YamlParser<'a> {
             self.push_event(YamlEvent::MapEnd(self.scanner.done_pos));
             return Ok(());
         }
-        let events_start = self.events_len();
+        self.begin_event_capture();
         let key_start_line = self.scanner.next_pos.line;
         let key_start_remains = self.scanner.remains();
         self.handle_flow_node()?;
@@ -476,19 +476,20 @@ impl<'a> YamlParser<'a> {
             )?;
             // Single-pair entry, e.g. `[ key: value ]`. Wrap the
             // already-emitted key node events into a flow mapping.
-            let key_events = self.take_events_since(events_start);
+            let key_events = self.end_event_capture();
             self.push_event(YamlEvent::MapStart(
                 None,
                 None,
                 YamlCollectionStyle::Flow,
                 self.scanner.next_pos,
             ));
-            for event in key_events {
-                self.push_event(event);
-            }
+            self.emit_events(key_events);
             self.scanner.next_char();
             self.handle_flow_node()?;
             self.push_event(YamlEvent::MapEnd(self.scanner.done_pos));
+        } else {
+            let key_events = self.end_event_capture();
+            self.emit_events(key_events);
         }
         Ok(())
     }

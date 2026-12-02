@@ -12,6 +12,16 @@ pub(crate) struct YamlParser<'a> {
     pub(crate) scanner: YamlScanner<'a>,
     states: Vec<YamlState>,
     events: Vec<YamlEvent>,
+    /// Local captures used when the parser must inspect a complete key
+    /// node before deciding whether it belongs to an implicit mapping.
+    /// Captures are nested, so replaying an inner capture while an
+    /// outer capture is active records the events in the outer one.
+    event_captures: Vec<Vec<YamlEvent>>,
+    /// Node properties written before an explicit key's compact
+    /// mapping (`? &a k: v`) decorate the mapping's first key node,
+    /// not the synthetic mapping itself. They are applied as that node
+    /// event is emitted rather than by rewriting an earlier event.
+    pending_key_props: Vec<(Option<String>, Option<String>)>,
     /// Indentation level of the innermost block collection, or `None`
     /// when the current node is not inside a block collection (e.g. a
     /// top-level document node). Block scalar content indentation is
@@ -109,62 +119,79 @@ impl<'a> YamlParser<'a> {
         key_start_remains[..consumed_len].chars().count()
     }
 
-    pub(crate) fn push_event(&mut self, event: YamlEvent) {
+    pub(crate) fn push_event(&mut self, mut event: YamlEvent) {
+        match &mut event {
+            YamlEvent::Scalar(anchor, tag, ..)
+            | YamlEvent::MapStart(anchor, tag, ..)
+            | YamlEvent::SequenceStart(anchor, tag, ..) => {
+                if let Some((pending_anchor, pending_tag)) =
+                    self.pending_key_props.last_mut()
+                {
+                    *anchor = pending_anchor.take();
+                    *tag = pending_tag.take();
+                    self.pending_key_props.pop();
+                }
+            }
+            YamlEvent::Alias(..) => {
+                // Alias callers reject node properties before reaching
+                // here; clear the pending properties defensively.
+                self.pending_key_props.pop();
+            }
+            _ => {}
+        }
         log::trace!("Got event {:?}", event);
-        self.events.push(event);
+        if let Some(capture) = self.event_captures.last_mut() {
+            capture.push(event);
+        } else {
+            self.events.push(event);
+        }
     }
 
-    /// Current count of the pushed events.
+    /// Start recording emitted events locally instead of appending
+    /// them to the document output.
+    pub(crate) fn begin_event_capture(&mut self) {
+        self.event_captures.push(Vec::new());
+    }
+
+    /// Finish the innermost capture and return its events.
+    pub(crate) fn end_event_capture(&mut self) -> Vec<YamlEvent> {
+        self.event_captures
+            .pop()
+            .expect("end_event_capture() without begin_event_capture()")
+    }
+
+    pub(crate) fn emit_events(&mut self, events: Vec<YamlEvent>) {
+        for event in events {
+            self.push_event(event);
+        }
+    }
+
+    pub(crate) fn defer_key_props(
+        &mut self,
+        anchor: Option<String>,
+        tag: Option<String>,
+    ) {
+        if anchor.is_some() || tag.is_some() {
+            self.pending_key_props.push((anchor, tag));
+        }
+    }
+
+    pub(crate) fn pending_key_props_len(&self) -> usize {
+        self.pending_key_props.len()
+    }
+
+    pub(crate) fn truncate_pending_key_props(&mut self, len: usize) {
+        self.pending_key_props.truncate(len);
+    }
+
+    /// Current count of the document events emitted so far.
     pub(crate) fn events_len(&self) -> usize {
         self.events.len()
     }
 
-    /// Take the events pushed since `start` out. Used to wrap an
-    /// already-emitted flow node into a single-pair flow mapping.
+    /// Take document events emitted since `start`.
     pub(crate) fn take_events_since(&mut self, start: usize) -> Vec<YamlEvent> {
         self.events.drain(start..).collect()
-    }
-
-    /// Attach node properties (`anchor`/`tag`) to the first node event
-    /// pushed at or after `start`, ignoring that range's leading
-    /// `MapStart`.
-    ///
-    /// Used for the compact mapping that an explicit key's content
-    /// forms (`? &a k : v`): the compact mapping has no node properties
-    /// slot, so properties written on the `?` indicator line decorate
-    /// its first key node instead (YAML 1.2.2 SPEC, production [202];
-    /// libyaml agrees), e.g. the `&a` of `? &a k : v` belongs to the
-    /// `k` scalar, not to the `{k: v}` mapping used as the key.
-    pub(crate) fn attach_props_to_compact_key(
-        &mut self,
-        start: usize,
-        anchor: Option<String>,
-        tag: Option<String>,
-    ) {
-        if anchor.is_none() && tag.is_none() {
-            return;
-        }
-        let mut events = self.events[start..].iter_mut();
-        // Skip the compact mapping's own `MapStart` event.
-        let _ = events.next();
-        for event in events {
-            match event {
-                YamlEvent::Scalar(a, t, ..)
-                | YamlEvent::MapStart(a, t, ..)
-                | YamlEvent::SequenceStart(a, t, ..) => {
-                    *a = anchor;
-                    *t = tag;
-                    return;
-                }
-                YamlEvent::Alias(..) => {
-                    // An alias carries no node properties; the callers
-                    // reject properties in front of an alias before
-                    // reaching here.
-                    return;
-                }
-                _ => {}
-            }
-        }
     }
 
     pub(crate) fn push_state(&mut self, state: YamlState) {
@@ -238,6 +265,8 @@ impl<'a> YamlParser<'a> {
             scanner: YamlScanner::new_at(input, start_line),
             states: Vec::new(),
             events: Vec::new(),
+            event_captures: Vec::new(),
+            pending_key_props: Vec::new(),
             block_indent: None,
             in_explicit_value: false,
             map_key_indent: None,
