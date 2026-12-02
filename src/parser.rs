@@ -78,6 +78,42 @@ pub(crate) const MAX_NESTING_DEPTH: usize = 128;
 /// key. Explicit (`? `-prefixed) keys are not subject to this limit.
 pub(crate) const MAX_IMPLICIT_KEY_LENGTH: usize = 1024;
 
+/// The structural kind of the node at the scanner position.
+///
+/// The recursive parser currently dispatches directly on scanner text.
+/// Keeping the classification in one helper lets the pull parser use
+/// the same precedence and indentation rules while the recursive
+/// parser remains the event-parity oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum NodeStart {
+    BlockSequence {
+        indent_count: usize,
+    },
+    BlockMap {
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        trigger: BlockMapTrigger,
+    },
+    QuotedScalar,
+    Alias,
+    FlowSequence,
+    FlowMap,
+    Properties,
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum BlockMapTrigger {
+    QuotedKey,
+    AliasKey,
+    FlowKey,
+    Separator,
+    ExplicitKey,
+    TrailingColon,
+}
+
 impl<'a> YamlParser<'a> {
     /// Current state
     pub(crate) fn cur_state(&self) -> &YamlState {
@@ -341,6 +377,19 @@ impl<'a> YamlParser<'a> {
     ) -> Result<Option<Vec<YamlEvent>>, Error> {
         let event_start = self.events_len();
         log::trace!("next_document {:?}", self.scanner.remains());
+        if !self.prepare_document()? {
+            return Ok(None);
+        }
+        self.handle_node(0, 0, None, None)?;
+        self.saw_directive = false;
+        self.yaml_directive_seen = false;
+        self.finish_document()?;
+        Ok(Some(self.take_events_since(event_start)))
+    }
+
+    /// Consume stream separation and emit the next `DocumentStart`.
+    /// Returns `false` at the end of the stream.
+    pub(crate) fn prepare_document(&mut self) -> Result<bool, Error> {
         loop {
             let Some(line) = self.scanner.peek_line() else {
                 if self.saw_directive {
@@ -353,7 +402,7 @@ impl<'a> YamlParser<'a> {
                         self.scanner.done_pos,
                     ));
                 }
-                return Ok(None);
+                return Ok(false);
             };
             if line.starts_with('\u{feff}') {
                 self.scanner.advance(1);
@@ -387,8 +436,7 @@ impl<'a> YamlParser<'a> {
                     self.scanner.next_pos,
                 ));
                 self.scanner.advance_till_linebreak();
-                self.handle_node(0, 0, None, None)?;
-                break;
+                return Ok(true);
             }
             if line.starts_with("--- ") || line.starts_with("---\t") {
                 // A block mapping may not start on the same line as the
@@ -423,8 +471,7 @@ impl<'a> YamlParser<'a> {
                     self.scanner.next_pos,
                 ));
                 self.scanner.advance_offset(4);
-                self.handle_node(0, 0, None, None)?;
-                break;
+                return Ok(true);
             }
             if is_document_end_marker(line) {
                 if self.saw_directive {
@@ -493,19 +540,13 @@ impl<'a> YamlParser<'a> {
                 false,
                 self.scanner.next_pos,
             ));
-            self.handle_node(0, 0, None, None)?;
-            break;
+            return Ok(true);
         }
-
-        self.saw_directive = false;
-        self.yaml_directive_seen = false;
-        self.finish_document()?;
-        Ok(Some(self.take_events_since(event_start)))
     }
 
     /// Emit the `DocumentEnd` event after a document's node has been
     /// parsed and leave the scanner at the next document (or EOF).
-    fn finish_document(&mut self) -> Result<(), Error> {
+    pub(crate) fn finish_document(&mut self) -> Result<(), Error> {
         // Comments and empty lines between the node and the document
         // marker belong to neither document.
         loop {
@@ -801,6 +842,187 @@ impl<'a> YamlParser<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Skip leading comments/empty lines and classify the next node
+    /// without consuming its content.
+    #[allow(dead_code)]
+    pub(crate) fn classify_node_start(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+    ) -> Result<NodeStart, Error> {
+        while let Some(line) = self.scanner.peek_line() {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            let indent_count = line.chars().take_while(|c| *c == ' ').count();
+            if (trimmed.is_empty() && indent_count <= first_indent_count)
+                || trimmed.starts_with('#')
+            {
+                self.scanner.advance_till_linebreak();
+            } else {
+                break;
+            }
+        }
+
+        let Some(line) = self.scanner.peek_line() else {
+            return Ok(NodeStart::Empty);
+        };
+        let indent_count = line.chars().take_while(|c| *c == ' ').count();
+        if indent_count < first_indent_count {
+            if self.cur_state().is_container() {
+                return Ok(NodeStart::Empty);
+            }
+            return Err(Error::new(
+                ErrorKind::LessIndentedWithoutParent,
+                format!("Less indented but without parent: {line:?}"),
+                self.scanner.next_pos,
+                self.scanner.next_pos,
+            ));
+        }
+
+        let trimmed = line.trim_start_matches(' ');
+        let code = strip_inline_comment(trimmed);
+        if code.starts_with("- ") || code.starts_with("-\t") || code == "-" {
+            let at_line_start = self.scanner.done_pos.column == 0
+                || self.scanner.done_pos.line != self.scanner.next_pos.line
+                || matches!(
+                    self.scanner.peek_char(),
+                    None | Some('\n') | Some('\r')
+                );
+            let indent_count = if at_line_start {
+                indent_count
+            } else {
+                rest_indent_count + indent_count - first_indent_count
+            };
+            return Ok(NodeStart::BlockSequence { indent_count });
+        }
+
+        if !self.cur_state().is_block_map_value()
+            && (code.starts_with('\'') || code.starts_with('"'))
+            && quoted_scalar_is_key(code)
+        {
+            return Ok(NodeStart::BlockMap {
+                first_indent_count: max(first_indent_count, indent_count),
+                rest_indent_count: max(rest_indent_count, indent_count),
+                trigger: BlockMapTrigger::QuotedKey,
+            });
+        }
+        if code.starts_with('\'') || code.starts_with('"') {
+            if quoted_scalar_is_key(code)
+                && self.scanner.done_pos.line != self.scanner.next_pos.line
+            {
+                return Ok(NodeStart::BlockMap {
+                    first_indent_count: max(first_indent_count, indent_count),
+                    rest_indent_count: max(rest_indent_count, indent_count),
+                    trigger: BlockMapTrigger::QuotedKey,
+                });
+            }
+            return Ok(NodeStart::QuotedScalar);
+        }
+
+        if let Some(after_star) = code.strip_prefix('*') {
+            let name_len = after_star
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ',' | '[' | ']' | '{' | '}')
+                })
+                .unwrap_or(after_star.len());
+            let after_name = after_star[name_len..].trim_start_matches(' ');
+            if after_name.starts_with(':')
+                && (after_name == ":"
+                    || after_name.starts_with(": ")
+                    || after_name.starts_with(":\t")
+                    || after_name.starts_with(":#"))
+            {
+                return Ok(NodeStart::BlockMap {
+                    first_indent_count: max(first_indent_count, indent_count),
+                    rest_indent_count: max(rest_indent_count, indent_count),
+                    trigger: BlockMapTrigger::AliasKey,
+                });
+            }
+            return Ok(NodeStart::Alias);
+        }
+
+        if code.starts_with('[') || code.starts_with('{') {
+            if flow_collection_is_key(code) {
+                return Ok(NodeStart::BlockMap {
+                    first_indent_count: max(first_indent_count, indent_count),
+                    rest_indent_count: max(rest_indent_count, indent_count),
+                    trigger: BlockMapTrigger::FlowKey,
+                });
+            }
+            return Ok(if code.starts_with('[') {
+                NodeStart::FlowSequence
+            } else {
+                NodeStart::FlowMap
+            });
+        }
+
+        let key_column =
+            if self.scanner.done_pos.line == self.scanner.next_pos.line {
+                self.scanner.next_pos.column.saturating_sub(1)
+            } else {
+                indent_count
+            };
+        if find_key_value_separator(code).is_some() {
+            return Ok(NodeStart::BlockMap {
+                first_indent_count: max(first_indent_count, indent_count),
+                rest_indent_count: max(rest_indent_count, key_column),
+                trigger: BlockMapTrigger::Separator,
+            });
+        }
+        if code == "?" || code.starts_with("? ") || code.starts_with("?\t") {
+            return Ok(NodeStart::BlockMap {
+                first_indent_count: max(first_indent_count, indent_count),
+                rest_indent_count: max(rest_indent_count, indent_count),
+                trigger: BlockMapTrigger::ExplicitKey,
+            });
+        }
+        if code.ends_with(':') {
+            return Ok(NodeStart::BlockMap {
+                first_indent_count: max(first_indent_count, indent_count),
+                rest_indent_count: max(rest_indent_count, key_column),
+                trigger: BlockMapTrigger::TrailingColon,
+            });
+        }
+        if code.starts_with('!') || code.starts_with('&') {
+            return Ok(NodeStart::Properties);
+        }
+        Ok(NodeStart::Empty)
+    }
+
+    /// Parse exactly one scalar node and return its event without
+    /// retaining the document event buffer.
+    #[allow(dead_code)]
+    pub(crate) fn parse_scalar_event(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+        anchor: Option<String>,
+        tag: Option<String>,
+    ) -> Result<Option<YamlEvent>, Error> {
+        self.begin_event_capture();
+        let result = self.handle_scalar(
+            first_indent_count,
+            rest_indent_count,
+            anchor,
+            tag,
+        );
+        let events = self.end_event_capture();
+        result?;
+        match events.as_slice() {
+            [] => Ok(None),
+            [event] => Ok(Some(event.clone())),
+            _ => Err(Error::new(
+                ErrorKind::Bug,
+                format!(
+                    "scalar parser emitted {} events instead of one",
+                    events.len()
+                ),
+                self.scanner.next_pos,
+                self.scanner.next_pos,
+            )),
+        }
     }
 
     /// Handle a container or scalar
