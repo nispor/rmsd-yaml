@@ -8,6 +8,9 @@
 //! alias can replay that range without cloning a subtree into a
 //! `Value`.
 
+#[path = "event_stream_de.rs"]
+pub(crate) mod event_stream_de;
+
 use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
 
 use serde::de::{
