@@ -96,10 +96,12 @@ pub(crate) enum NodeStart {
         trigger: BlockMapTrigger,
     },
     QuotedScalar,
+    PlainScalar,
     Alias,
     FlowSequence,
     FlowMap,
     Properties,
+    TabsConsumed,
     Empty,
 }
 
@@ -342,6 +344,24 @@ impl<'a> YamlParser<'a> {
     /// Whether the just-parsed document was explicitly terminated.
     pub(crate) fn is_doc_terminated(&self) -> bool {
         self.doc_terminated
+    }
+
+    pub(crate) fn reset_document_flags(&mut self) {
+        self.saw_directive = false;
+        self.yaml_directive_seen = false;
+    }
+
+    pub(crate) fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    pub(crate) fn new_streaming(input: &'a str, max_depth: usize) -> Self {
+        let input = Self::strip_bom(input);
+        Self::new_validated(input, max_depth, true, 1)
+    }
+
+    pub(crate) fn take_all_events(&mut self) -> Vec<YamlEvent> {
+        self.take_events_since(0)
     }
 
     /// Like [`Self::parse_to_events`], but nodes nested deeper than
@@ -882,6 +902,25 @@ impl<'a> YamlParser<'a> {
 
         let trimmed = line.trim_start_matches(' ');
         let code = strip_inline_comment(trimmed);
+        if trimmed.starts_with('\t') {
+            let after_tabs = line.trim_start_matches([' ', '\t']);
+            if tab_content_is_block_node(after_tabs) {
+                return Err(Error::new(
+                    ErrorKind::InvalidStartOfToken,
+                    "Tab(\\t) cannot be used as start of any YAML node"
+                        .to_string(),
+                    self.scanner.next_pos,
+                    self.scanner.next_pos,
+                ));
+            }
+            let leading =
+                line.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
+            self.scanner.advance(leading);
+            return Ok(NodeStart::TabsConsumed);
+        }
+        if self.scanner.next_pos.column == 1 && is_document_end_marker(line) {
+            return Ok(NodeStart::Empty);
+        }
         if code.starts_with("- ") || code.starts_with("-\t") || code == "-" {
             let at_line_start = self.scanner.done_pos.column == 0
                 || self.scanner.done_pos.line != self.scanner.next_pos.line
@@ -988,7 +1027,18 @@ impl<'a> YamlParser<'a> {
         if code.starts_with('!') || code.starts_with('&') {
             return Ok(NodeStart::Properties);
         }
-        Ok(NodeStart::Empty)
+        if code.starts_with('%') {
+            return Err(Error::new(
+                ErrorKind::MissingDocumentEndMarkerBeforeDirective,
+                format!(
+                    "Directive is only allowed before document start marker \
+                     `---` or after document end marker `...`, but got: {line}"
+                ),
+                self.scanner.next_pos,
+                self.scanner.next_pos,
+            ));
+        }
+        Ok(NodeStart::PlainScalar)
     }
 
     /// Parse exactly one scalar node and return its event without
@@ -1612,7 +1662,7 @@ impl<'a> YamlParser<'a> {
 
     /// After a flow collection in block context, only spaces, a line
     /// break, a comment or EOF may follow.
-    fn expect_flow_end_separation(&mut self) -> Result<(), Error> {
+    pub(crate) fn expect_flow_end_separation(&mut self) -> Result<(), Error> {
         let mut saw_space = false;
         while self.scanner.peek_char() == Some(' ') {
             saw_space = true;

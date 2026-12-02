@@ -67,6 +67,8 @@ mod event;
 pub(crate) mod event_de;
 mod map;
 mod parser;
+#[allow(dead_code)]
+mod parser_stream;
 mod position;
 mod scalar;
 mod scalar_ser;
