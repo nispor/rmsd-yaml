@@ -1,39 +1,57 @@
 # Changelog
-## [Unreleased]
+## [0.3.0] - 2026-12-06
+### Breaking changes
+ - `ErrorKind` is now `#[non_exhaustive]`; `Io` and `InvalidUtf8` were
+   added to distinguish reader failures. (03a487f)
+
 ### New features
  - `BorrowedDeserializer` provides lending multi-document deserialization
-   without buffering the complete document event stream.
+   without buffering the complete document event stream. (7231df2,
+   03a487f)
  - The pull parser yields events from resumable block and flow
-   collection frames, with lazy per-document validation.
+   collection frames, with lazy per-document validation. (0fc1dc4,
+   78fe0bc, ff0c60a, 03a487f)
  - `ReaderDeserializer` incrementally accepts reader input, retaining
    only the current document, and yields `DocumentDeserializer` values.
+   (03a487f)
  - Borrowed deserialization now supports direct plain and unescaped
-   quoted `&str` scalar targets.
- - `from_value()` converts an owned `Value` back into a `T`.
+   quoted `&str` scalar targets. (03a487f)
+ - `from_value()` converts an owned `Value` back into a `T`. (e242c57)
  - `to_writer()`/`to_writer_with_opt()` write a single document.
+   (e242c57)
  - `Serializer` emits multiple documents into one stream, separating
-   them with `---`.
+   them with `---`. (e242c57)
  - Single-document deserialization now walks the event stream directly
-   instead of composing a `Value` tree first.
-
-### Breaking changes
- - The public streaming APIs are now `BorrowedDeserializer` for `&str`
-   input and `ReaderDeserializer` for reader input. The previous
-   iterator-based `Deserializer` and `StreamDeserializer` names were
-   removed.
- - `ErrorKind` is now `#[non_exhaustive]` and distinguishes `Io` and
-   `InvalidUtf8` failures.
+   instead of composing a `Value` tree first. (e242c57, 4ac0c65,
+   7231df2, 03a487f)
+ - Multi-document streams support bare and inline documents, directives,
+   explicit empty documents, block scalars containing markers, document
+   end markers with trailing comments, and per-document anchor/tag scopes.
+   (e242c57, 67804e9)
+ - Multi-document deserializers enforce configured depth, node, alias, and
+   input-size limits. (e242c57, 03a487f)
 
 ### Bug fixes
  - deserializer: Move sequence/map/enum data out of the `Value` tree
-   instead of cloning it.
+   instead of cloning it. (e242c57)
  - deserializer: Report `InputTooLarge` instead of an invalid-UTF-8
    error when `max_input_bytes` cuts through a multi-byte character.
+   (67804e9)
+ - deserializer: Surface a malformed trailing document before returning
+   `NoSupportMultipleDocuments`. (e242c57)
+ - deserializer: Reject a second empty document in the single-document
+   APIs. (67804e9)
  - parser: Validate raw characters per document so an invalid character
    in a later document does not prevent earlier stream documents from
-   being read.
+   being read. (67804e9)
  - parser: Accept a byte order mark at the start of any document in a
-   stream.
+   stream. (67804e9)
+ - parser: Preserve absolute line positions for errors in later stream
+   documents. (67804e9)
+ - parser: Capture compact-key events locally instead of rewriting
+   already emitted events. (0fc1dc4)
+ - parser: Parse explicit mapping-key content as a full node so
+   multiline scalars are not treated as implicit keys. (03a487f)
 
 ## [0.2.0] - 2026-10-28
 ### Breaking changes
