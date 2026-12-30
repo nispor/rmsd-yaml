@@ -6,7 +6,9 @@ use serde::de::{self, Visitor};
 
 use crate::{
     Error, ErrorKind, YamlEvent, YamlParseOption, YamlPosition,
-    event_de::event_stream_de::{EventCursor, StreamEventDeserializer},
+    event_de::event_stream_de::{
+        EventCursor, LineIndex, StreamEventDeserializer,
+    },
     parser_stream::StreamingParser,
 };
 
@@ -29,6 +31,7 @@ pub struct BorrowedDeserializer<'de> {
     max_nodes: usize,
     started: bool,
     state: Rc<RefCell<StreamState>>,
+    line_index: Rc<RefCell<LineIndex>>,
 }
 
 impl<'de> BorrowedDeserializer<'de> {
@@ -47,6 +50,7 @@ impl<'de> BorrowedDeserializer<'de> {
             max_nodes: option.max_nodes,
             started: false,
             state: Rc::new(RefCell::new(StreamState::default())),
+            line_index: Rc::new(RefCell::new(LineIndex::default())),
         })
     }
 
@@ -86,6 +90,7 @@ impl<'de> BorrowedDeserializer<'de> {
                 let inner = StreamEventDeserializer::new(
                     cursor,
                     input,
+                    Rc::clone(&self.line_index),
                     self.max_depth,
                     self.max_nodes,
                 );

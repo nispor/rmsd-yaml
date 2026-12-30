@@ -137,6 +137,20 @@ let yaml = to_string_with_opt(
   targets without `visit_enum`. Tagged nodes are supported by `Value`
   and Rust enum targets.
 
+## Performance benchmark
+
+Run the release-mode benchmark and linear-scaling regression checks
+with:
+
+```sh
+cargo bench --bench performance
+```
+
+The check compares a workload with 4x its input size; a linear parser
+or serializer should scale by about 4x, while a quadratic regression
+scales by about 16x. The threshold includes margin for noisy CI
+runners.
+
 ## License
 
 Apache-2.0

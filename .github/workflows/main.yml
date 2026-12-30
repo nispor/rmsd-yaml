@@ -26,3 +26,6 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - name: Performance benchmark
+        run: cargo bench --bench performance

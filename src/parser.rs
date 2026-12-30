@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{cmp::max, collections::HashMap};
+use std::{cell::Cell, cmp::max, collections::HashMap};
 
 use crate::{
     Error, ErrorKind, YamlEvent, YamlPosition, YamlScalarStyle, YamlScanner,
@@ -67,6 +67,10 @@ pub(crate) struct YamlParser<'a> {
     /// Maximum value `depth` may reach, configurable via
     /// `YamlParseOption::max_depth`. Defaults to `MAX_NESTING_DEPTH`.
     max_depth: usize,
+    /// Cached scanner line whose following line was already validated by
+    /// `check_flow_line_start`, so repeated flow entries on the same line
+    /// do not rescan the rest of the line.
+    flow_line_checked: Cell<Option<usize>>,
 }
 
 /// Maximum supported YAML node nesting depth (block or flow). Chosen
@@ -339,6 +343,7 @@ impl<'a> YamlParser<'a> {
             doc_terminated,
             depth: 0,
             max_depth,
+            flow_line_checked: Cell::new(None),
         }
     }
 
@@ -754,6 +759,11 @@ impl<'a> YamlParser<'a> {
     /// content or with a document marker (YAML 1.2.2 SPEC, 7.4;
     /// tabs-in-various-contexts, invalid-document-markers-in-flow-style).
     pub(crate) fn check_flow_line_start(&self) -> Result<(), Error> {
+        let current_line = self.scanner.next_pos.line;
+        if self.flow_line_checked.get() == Some(current_line) {
+            return Ok(());
+        }
+        self.flow_line_checked.set(Some(current_line));
         if let Some(line) = self.scanner.remains().split(['\n', '\r']).nth(1) {
             let trimmed = line.trim_start_matches([' ', '\t']);
             // Document markers are only forbidden at column 0; an
