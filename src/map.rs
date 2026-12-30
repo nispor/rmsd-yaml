@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::RandomState},
     hash::{BuildHasher, DefaultHasher, Hasher},
 };
 
@@ -20,13 +20,53 @@ use crate::{
 const NO_INDEX: usize = usize::MAX;
 
 #[derive(Clone, Default)]
+struct MappingHasher {
+    key_hasher: RandomState,
+}
+
+impl MappingHasher {
+    fn key_hash(&self, key: &Value) -> u64 {
+        self.key_hasher.hash_one(key)
+    }
+}
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+impl BuildHasher for MappingHasher {
+    type Hasher = IdentityHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Mapping {
     // Entries in insertion order. `pop()` removes from the end.
     entries: Vec<(Value, Value)>,
     // Maps a key hash to the most recently inserted entry with that hash.
     // Entries sharing a hash are chained through `next_same_hash`, which is
     // indexed in parallel with `entries`.
-    index: HashMap<u64, usize>,
+    index: HashMap<u64, usize, MappingHasher>,
     next_same_hash: Vec<usize>,
 }
 
@@ -78,7 +118,7 @@ impl Mapping {
     }
 
     fn hash_key(&self, key: &Value) -> u64 {
-        self.index.hasher().hash_one(key)
+        self.index.hasher().key_hash(key)
     }
 
     fn find_index(&self, key: &Value, hash: u64) -> Option<usize> {
