@@ -6,6 +6,7 @@ use crate::{Error, ErrorKind, YamlPosition};
 
 #[derive(Debug)]
 pub(crate) struct YamlScanner<'a> {
+    input: &'a str,
     // We are Peekable does not have `as_str()`, so we use  CharIndices
     iter: CharIndices<'a>,
     pub(crate) next_pos: YamlPosition,
@@ -18,6 +19,7 @@ impl<'a> YamlScanner<'a> {
     /// so positions stay absolute within the stream.
     pub(crate) fn new_at(input: &'a str, start_line: usize) -> Self {
         Self {
+            input,
             iter: input.char_indices(),
             next_pos: if input.is_empty() {
                 YamlPosition::EOF
@@ -35,6 +37,17 @@ impl<'a> YamlScanner<'a> {
     /// Byte offset of the next character in the original input.
     pub(crate) fn offset(&self) -> usize {
         self.iter.offset()
+    }
+
+    /// Number of Unicode characters consumed since `start_offset`.
+    /// Only scans the consumed slice, so callers avoiding O(n²) work
+    /// on large documents must store the offset rather than a char
+    /// count of the whole remaining input.
+    pub(crate) fn consumed_chars_since_offset(
+        &self,
+        start_offset: usize,
+    ) -> usize {
+        self.input[start_offset..self.offset()].chars().count()
     }
 
     pub(crate) fn remains(&self) -> &'a str {

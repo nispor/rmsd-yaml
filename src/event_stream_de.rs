@@ -253,6 +253,7 @@ impl<'a> EventCursor<'a> {
 pub(crate) struct StreamEventDeserializer<'src, 'de> {
     cursor: EventCursor<'src>,
     source: &'de str,
+    line_index: Rc<RefCell<LineIndex>>,
     depth: usize,
     path: String,
     remaining_nodes: Rc<Cell<usize>>,
@@ -265,12 +266,14 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
     pub(crate) fn new(
         cursor: EventCursor<'src>,
         source: &'de str,
+        line_index: Rc<RefCell<LineIndex>>,
         max_depth: usize,
         max_nodes: usize,
     ) -> Self {
         Self {
             cursor,
             source,
+            line_index,
             depth: 0,
             path: String::new(),
             remaining_nodes: Rc::new(Cell::new(max_nodes)),
@@ -284,6 +287,7 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
         Self {
             cursor: self.cursor.clone(),
             source: self.source,
+            line_index: Rc::clone(&self.line_index),
             depth: self.depth,
             path: self.path.clone(),
             remaining_nodes: Rc::clone(&self.remaining_nodes),
@@ -301,6 +305,7 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
         Self {
             cursor,
             source: self.source,
+            line_index: Rc::clone(&self.line_index),
             depth: self.depth,
             path: self.path.clone(),
             remaining_nodes: Rc::clone(&self.remaining_nodes),
@@ -348,7 +353,11 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
         else {
             return Ok(None);
         };
-        let Some(offset) = byte_offset_at(self.source, *start) else {
+        let Some(offset) = self
+            .line_index
+            .borrow_mut()
+            .byte_offset(self.source, *start)
+        else {
             return Ok(None);
         };
         let remaining = &self.source[offset..];
@@ -1199,31 +1208,64 @@ impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src, 'de> {
     }
 }
 
-fn byte_offset_at(input: &str, position: YamlPosition) -> Option<usize> {
-    if position.line == 0 || position.column == 0 {
-        return None;
-    }
-    let mut line = 1usize;
-    let mut column = 1usize;
-    let mut chars = input.char_indices().peekable();
-    while let Some((offset, ch)) = chars.next() {
-        if line == position.line && column == position.column {
-            return Some(offset);
-        }
-        if ch == '\r' {
-            if chars.peek().is_some_and(|(_, next)| *next == '\n') {
-                chars.next();
+#[derive(Debug, Default)]
+pub(crate) struct LineIndex {
+    starts: Option<Vec<usize>>,
+}
+
+impl LineIndex {
+    fn line_starts(&mut self, input: &str) -> &[usize] {
+        self.starts.get_or_insert_with(|| {
+            let bytes = input.as_bytes();
+            let mut starts = vec![0usize];
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\n' => {
+                        starts.push(i + 1);
+                        i += 1;
+                    }
+                    b'\r' => {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            starts.push(i + 2);
+                            i += 2;
+                        } else {
+                            starts.push(i + 1);
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
             }
-            line += 1;
-            column = 1;
-        } else if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
+            starts
+        })
+    }
+
+    pub(crate) fn byte_offset(
+        &mut self,
+        input: &str,
+        position: YamlPosition,
+    ) -> Option<usize> {
+        if position.line == 0 || position.column == 0 {
+            return None;
+        }
+        let line_index = position.line - 1;
+        let line_start = *self.line_starts(input).get(line_index)?;
+        let line_end = self
+            .starts
+            .as_ref()
+            .and_then(|starts| starts.get(line_index + 1))
+            .copied()
+            .unwrap_or(input.len());
+        let mut column = 1usize;
+        for (offset, _) in input[line_start..line_end].char_indices() {
+            if column == position.column {
+                return Some(line_start + offset);
+            }
             column += 1;
         }
+        (column == position.column).then_some(line_end)
     }
-    (line == position.line && column == position.column).then_some(input.len())
 }
 
 struct StreamEnumAccess<'src, 'de> {
@@ -1391,6 +1433,36 @@ mod tests {
             cursor.peek().unwrap().as_deref(),
             Some(YamlEvent::Scalar(_, _, value, ..)) if value == "tail"
         ));
+    }
+
+    #[test]
+    fn line_index_maps_positions_to_byte_offsets() {
+        let mut index = LineIndex::default();
+        let input = "a\né:b\r\nc\r";
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(1, 1)),
+            Some(0)
+        );
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(2, 1)),
+            Some(2)
+        );
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(2, 2)),
+            Some(4)
+        );
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(2, 3)),
+            Some(5)
+        );
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(3, 1)),
+            Some(8)
+        );
+        assert_eq!(
+            index.byte_offset(input, crate::YamlPosition::new(4, 1)),
+            Some(10)
+        );
     }
 
     #[test]

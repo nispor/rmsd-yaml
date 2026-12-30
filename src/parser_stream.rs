@@ -976,7 +976,7 @@ enum BlockMapStage {
     NeedKey,
     AwaitImplicitKey {
         key_indent: usize,
-        start_remaining_chars: usize,
+        start_offset: usize,
     },
     AwaitExplicitKey {
         key_column: usize,
@@ -1122,7 +1122,7 @@ impl BlockMapFrame {
             }
             BlockMapStage::AwaitImplicitKey {
                 key_indent,
-                start_remaining_chars,
+                start_offset,
             } => {
                 while parser.scanner.peek_char() == Some(' ') {
                     parser.scanner.next_char();
@@ -1148,8 +1148,8 @@ impl BlockMapFrame {
                         parser.scanner.next_pos,
                     ));
                 }
-                let consumed_chars = start_remaining_chars
-                    .saturating_sub(parser.scanner.remains().chars().count());
+                let consumed_chars =
+                    parser.scanner.consumed_chars_since_offset(start_offset);
                 parser.check_implicit_key_length(
                     consumed_chars.saturating_sub(key_indent),
                 )?;
@@ -1333,7 +1333,7 @@ impl BlockMapFrame {
             ));
             self.stage = BlockMapStage::AwaitImplicitKey {
                 key_indent: key_column,
-                start_remaining_chars: parser.scanner.remains().chars().count(),
+                start_offset: parser.scanner.offset(),
             };
             return Ok(FrameAction::Continue);
         }
@@ -1431,10 +1431,10 @@ impl BlockMapFrame {
             }));
         }
 
-        let start_remaining_chars = parser.scanner.remains().chars().count();
+        let start_offset = parser.scanner.offset();
         self.stage = BlockMapStage::AwaitImplicitKey {
             key_indent: key_column,
-            start_remaining_chars,
+            start_offset,
         };
         let (anchor, tag) = self.first_key_props.take().unwrap_or((None, None));
         let starts_mid_line = parser.scanner.done_pos.line
@@ -1689,7 +1689,7 @@ enum FlowSequenceStage {
     NeedEntry,
     AwaitImplicitKey {
         start_line: usize,
-        start_remaining_chars: usize,
+        start_offset: usize,
     },
     AwaitExplicitKey,
     NeedValue,
@@ -1732,7 +1732,7 @@ impl FlowSequenceFrame {
         match self.stage {
             FlowSequenceStage::AwaitImplicitKey {
                 start_line,
-                start_remaining_chars,
+                start_offset,
             } => {
                 parser.scanner.skip_flow_separation();
                 if parser.scanner.peek_char() == Some(':') {
@@ -1747,9 +1747,9 @@ impl FlowSequenceFrame {
                         ));
                     }
                     parser.check_implicit_key_length(
-                        start_remaining_chars.saturating_sub(
-                            parser.scanner.remains().chars().count(),
-                        ),
+                        parser
+                            .scanner
+                            .consumed_chars_since_offset(start_offset),
                     )?;
                     let key_events = parser.end_event_capture();
                     parser.push_event(YamlEvent::MapStart(
@@ -1975,7 +1975,7 @@ impl FlowSequenceFrame {
         parser.begin_event_capture();
         self.stage = FlowSequenceStage::AwaitImplicitKey {
             start_line: parser.scanner.next_pos.line,
-            start_remaining_chars: parser.scanner.remains().chars().count(),
+            start_offset: parser.scanner.offset(),
         };
         Ok(FrameAction::NeedChild(NodeArgs {
             first_indent_count: 0,
@@ -2001,10 +2001,7 @@ struct FlowMapFrame {
 #[derive(Debug)]
 enum FlowMapStage {
     NeedKey,
-    AwaitKey {
-        implicit: bool,
-        start_remaining_chars: usize,
-    },
+    AwaitKey { implicit: bool, start_offset: usize },
     NeedValue,
     AwaitValue,
     AfterEntry,
@@ -2044,15 +2041,15 @@ impl FlowMapFrame {
         match self.stage {
             FlowMapStage::AwaitKey {
                 implicit,
-                start_remaining_chars,
+                start_offset,
             } => {
                 parser.scanner.skip_flow_separation();
                 if parser.scanner.peek_char() == Some(':') {
                     if implicit {
                         parser.check_implicit_key_length(
-                            start_remaining_chars.saturating_sub(
-                                parser.scanner.remains().chars().count(),
-                            ),
+                            parser
+                                .scanner
+                                .consumed_chars_since_offset(start_offset),
                         )?;
                     }
                     parser.scanner.next_char();
@@ -2184,7 +2181,7 @@ impl FlowMapFrame {
         }
         parser.check_flow_entry_indentation(self.flow_start_line)?;
         parser.check_flow_line_start()?;
-        let start_remaining_chars = parser.scanner.remains().chars().count();
+        let start_offset = parser.scanner.offset();
         if parser.scanner.peek_char() == Some(':') {
             let pos = parser.scanner.next_pos;
             parser.push_event(YamlEvent::Scalar(
@@ -2222,7 +2219,7 @@ impl FlowMapFrame {
         }
         self.stage = FlowMapStage::AwaitKey {
             implicit: !explicit,
-            start_remaining_chars,
+            start_offset,
         };
         Ok(FrameAction::NeedChild(NodeArgs {
             first_indent_count: 0,
