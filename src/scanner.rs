@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::str::CharIndices;
-
 use crate::{Error, ErrorKind, YamlPosition};
 
 #[derive(Debug)]
 pub(crate) struct YamlScanner<'a> {
     input: &'a str,
-    // We are Peekable does not have `as_str()`, so we use  CharIndices
-    iter: CharIndices<'a>,
+    offset: usize,
     pub(crate) next_pos: YamlPosition,
     pub(crate) done_pos: YamlPosition,
     invalid_char: Option<(YamlPosition, char)>,
@@ -21,7 +18,7 @@ impl<'a> YamlScanner<'a> {
     pub(crate) fn new_at(input: &'a str, start_line: usize) -> Self {
         Self {
             input,
-            iter: input.char_indices(),
+            offset: 0,
             next_pos: if input.is_empty() {
                 YamlPosition::EOF
             } else {
@@ -38,7 +35,7 @@ impl<'a> YamlScanner<'a> {
 
     /// Byte offset of the next character in the original input.
     pub(crate) fn offset(&self) -> usize {
-        self.iter.offset()
+        self.offset
     }
 
     /// Number of Unicode characters consumed since `start_offset`.
@@ -49,42 +46,48 @@ impl<'a> YamlScanner<'a> {
         &self,
         start_offset: usize,
     ) -> usize {
-        self.input[start_offset..self.offset()].chars().count()
+        self.input[start_offset..self.offset].chars().count()
     }
 
     pub(crate) fn remains(&self) -> &'a str {
-        self.iter.as_str()
+        &self.input[self.offset..]
     }
 
     pub(crate) fn peek_char(&self) -> Option<char> {
-        self.iter.as_str().chars().next()
+        self.remains().chars().next()
     }
 
     pub(crate) fn peek_till_linebreak_or_space(&self) -> &str {
-        self.remains()
-            .split(['\r', '\n', ' '])
-            .next()
-            .unwrap_or_default()
+        let remains = self.remains();
+        let len = remains
+            .as_bytes()
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n' | b' '))
+            .unwrap_or(remains.len());
+        &remains[..len]
     }
 
     pub(crate) fn peek_till_linebreak(&self) -> &str {
-        self.remains()
-            .split(['\r', '\n'])
-            .next()
-            .unwrap_or_default()
+        let remains = self.remains();
+        let len = remains
+            .as_bytes()
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(remains.len());
+        &remains[..len]
     }
 
     pub(crate) fn peek_line(&self) -> Option<&'a str> {
-        if self.remains().is_empty() {
-            None
-        } else {
-            Some(
-                self.remains()
-                    .split_once(['\n', '\r'])
-                    .map(|(s, _)| s)
-                    .unwrap_or(self.remains()),
-            )
+        let remains = self.remains();
+        if remains.is_empty() {
+            return None;
         }
+        let len = remains
+            .as_bytes()
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(remains.len());
+        Some(&remains[..len])
     }
 
     pub(crate) fn next_line(&mut self) -> Option<&'a str> {
@@ -101,20 +104,81 @@ impl<'a> YamlScanner<'a> {
         }
     }
 
+    fn advance_ascii_run(&mut self, run: usize) {
+        debug_assert!(run > 0);
+        let last_column = self.next_pos.column + run - 1;
+        self.done_pos = YamlPosition::new(self.next_pos.line, last_column);
+        self.next_pos = if self.offset + run < self.input.len() {
+            YamlPosition::new(self.next_pos.line, last_column + 1)
+        } else {
+            self.done_pos
+        };
+        self.offset += run;
+    }
+
+    /// Consume and return the longest prefix of printable ASCII bytes
+    /// matching `predicate` on the current line.
+    pub(crate) fn take_ascii_run(
+        &mut self,
+        mut predicate: impl FnMut(u8) -> bool,
+    ) -> &'a str {
+        let start = self.offset;
+        let mut end = start;
+        for &b in self.input.as_bytes()[start..].iter() {
+            if !(b == b'\t' || (0x20..=0x7e).contains(&b)) || !predicate(b) {
+                break;
+            }
+            end += 1;
+        }
+        let run = end - start;
+        if run > 0 {
+            self.advance_ascii_run(run);
+        }
+        &self.input[start..end]
+    }
+
     /// Advance byte counts
     pub(crate) fn advance_offset(&mut self, offset: usize) {
         // Clamp to the remaining input: an `offset` past the end (e.g.
         // consuming a trailing `--- ` marker that reaches EOF exactly)
         // must still advance to EOF instead of leaving the scanner
         // stuck, which would loop forever pushing events.
-        let end_offset = self.iter.offset() + offset.min(self.remains().len());
-        while self.iter.offset() < end_offset {
-            self.next_char();
+        let end_offset = self.offset + offset.min(self.remains().len());
+        if !self.input.is_char_boundary(end_offset) {
+            while self.offset < end_offset {
+                if self.next_char().is_none() {
+                    return;
+                }
+            }
+            return;
+        }
+        while self.offset < end_offset {
+            // Fast path for a run of printable ASCII on the current
+            // line: skip the slice and update the position once.
+            let bytes = self.input.as_bytes();
+            let mut run = 0usize;
+            while self.offset + run < end_offset {
+                let b = bytes[self.offset + run];
+                if b == b'\n'
+                    || b == b'\r'
+                    || !(b == b'\t' || (0x20..=0x7e).contains(&b))
+                {
+                    break;
+                }
+                run += 1;
+            }
+            if run > 0 {
+                self.advance_ascii_run(run);
+                continue;
+            }
+            if self.next_char().is_none() {
+                break;
+            }
         }
     }
 
     pub(crate) fn advance_till_linebreak(&mut self) {
-        self.advance(self.peek_till_linebreak().chars().count());
+        self.advance_offset(self.peek_till_linebreak().len());
         let c = self.next_char();
         // A `\r\n` pair is a single line break: also consume the `\n`.
         if c == Some('\r') && self.peek_char() == Some('\n') {
@@ -123,7 +187,7 @@ impl<'a> YamlScanner<'a> {
     }
 
     pub(crate) fn advance_till_linebreak_or_space(&mut self) {
-        self.advance(self.peek_till_linebreak_or_space().chars().count());
+        self.advance_offset(self.peek_till_linebreak_or_space().len());
         self.next_char();
     }
 
@@ -147,7 +211,8 @@ impl<'a> YamlScanner<'a> {
     }
 
     pub(crate) fn next_char(&mut self) -> Option<char> {
-        let c = self.iter.next()?.1;
+        let c = self.remains().chars().next()?;
+        self.offset += c.len_utf8();
         log::trace!("next char {:?}", c);
         if self.invalid_char.is_none() && !is_yaml_printable(c) {
             self.invalid_char = Some((self.next_pos, c));
