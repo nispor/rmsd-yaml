@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::hash::{DefaultHasher, Hasher};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, DefaultHasher, Hasher},
+};
 
-use indexmap::IndexMap;
 use serde::de::{DeserializeSeed, MapAccess};
 
 use crate::{
@@ -15,8 +17,44 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Mapping(IndexMap<Value, Value>);
+const NO_INDEX: usize = usize::MAX;
+
+#[derive(Clone, Default)]
+pub struct Mapping {
+    // Entries in insertion order. `pop()` removes from the end.
+    entries: Vec<(Value, Value)>,
+    // Maps a key hash to the most recently inserted entry with that hash.
+    // Entries sharing a hash are chained through `next_same_hash`, which is
+    // indexed in parallel with `entries`.
+    index: HashMap<u64, usize>,
+    next_same_hash: Vec<usize>,
+}
+
+impl std::fmt::Debug for Mapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Entries<'a>(&'a Mapping);
+
+        impl std::fmt::Debug for Entries<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map().entries(self.0.iter()).finish()
+            }
+        }
+
+        f.debug_tuple("Mapping").field(&Entries(self)).finish()
+    }
+}
+
+impl PartialEq for Mapping {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.iter()
+            .all(|(key, value)| other.get(key) == Some(value))
+    }
+}
+
+impl Eq for Mapping {}
 
 impl std::hash::Hash for Mapping {
     fn hash<H>(&self, state: &mut H)
@@ -24,7 +62,7 @@ impl std::hash::Hash for Mapping {
         H: Hasher,
     {
         let mut h: u64 = 0;
-        for (k, v) in &self.0 {
+        for (k, v) in self.iter() {
             let mut hasher = DefaultHasher::new();
             k.hash(&mut hasher);
             v.hash(&mut hasher);
@@ -36,35 +74,83 @@ impl std::hash::Hash for Mapping {
 
 impl Mapping {
     pub fn new() -> Self {
-        Self(IndexMap::new())
+        Self::default()
+    }
+
+    fn hash_key(&self, key: &Value) -> u64 {
+        self.index.hasher().hash_one(key)
+    }
+
+    fn find_index(&self, key: &Value, hash: u64) -> Option<usize> {
+        let mut current = self.index.get(&hash).copied();
+        while let Some(idx) = current {
+            if self.entries[idx].0 == *key {
+                return Some(idx);
+            }
+            let next = self.next_same_hash[idx];
+            current = (next != NO_INDEX).then_some(next);
+        }
+        None
+    }
+
+    fn insert_with_hash(&mut self, key: Value, val: Value, hash: u64) {
+        if let Some(idx) = self.find_index(&key, hash) {
+            self.entries[idx].1 = val;
+            return;
+        }
+        let idx = self.entries.len();
+        let previous = self.index.insert(hash, idx).unwrap_or(NO_INDEX);
+        self.next_same_hash.push(previous);
+        self.entries.push((key, val));
     }
 
     pub fn insert(&mut self, key: Value, val: Value) {
-        self.0.insert(key, val);
+        let hash = self.hash_key(&key);
+        self.insert_with_hash(key, val, hash);
+    }
+
+    fn get_with_hash(&self, key: &Value, hash: u64) -> Option<&Value> {
+        self.find_index(key, hash).map(|idx| &self.entries[idx].1)
     }
 
     pub fn get(&self, key: &Value) -> Option<&Value> {
-        self.0.get(key)
+        let hash = self.hash_key(key);
+        self.get_with_hash(key, hash)
     }
 
     pub fn contains_key(&self, key: &Value) -> bool {
-        self.0.contains_key(key)
+        self.get(key).is_some()
+    }
+
+    fn pop_with_hash(&mut self, hash: u64) -> Option<(Value, Value)> {
+        let (key, value) = self.entries.pop()?;
+        let next = self.next_same_hash.pop().expect("parallel vectors");
+        // Entries are only ever removed from the end, so the removed entry
+        // is the head of its hash chain.
+        debug_assert_eq!(self.index.get(&hash), Some(&self.entries.len()));
+        if next == NO_INDEX {
+            self.index.remove(&hash);
+        } else {
+            self.index.insert(hash, next);
+        }
+        Some((key, value))
     }
 
     pub fn pop(&mut self) -> Option<(Value, Value)> {
-        self.0.pop()
+        let hash = self.entries.last().map(|(key, _)| self.hash_key(key))?;
+        self.pop_with_hash(hash)
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
-        self.0.iter()
+        self.entries.iter().map(|(key, value)| (key, value))
     }
 }
 
@@ -1541,5 +1627,152 @@ impl<'a> YamlParser<'a> {
         self.push_event(YamlEvent::MapEnd(self.scanner.done_pos));
         self.pop_state();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::hash_map::DefaultHasher, hash::Hasher};
+
+    use super::Mapping;
+    use crate::Value;
+
+    fn key(s: &str) -> Value {
+        Value::from(s)
+    }
+
+    fn entries(map: &Mapping) -> Vec<(String, String)> {
+        map.iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().unwrap().to_string(),
+                    v.as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn insertion_order_duplicate_updates_and_pop() {
+        let mut map = Mapping::new();
+        map.insert(key("a"), key("1"));
+        map.insert(key("b"), key("2"));
+        map.insert(key("c"), key("3"));
+
+        // Re-inserting an existing key updates the value in place.
+        map.insert(key("a"), key("10"));
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key(&key("a")));
+        assert_eq!(map.get(&key("a")).unwrap().as_str().unwrap(), "10");
+        assert!(map.get(&key("missing")).is_none());
+        assert_eq!(
+            entries(&map),
+            vec![
+                ("a".to_string(), "10".to_string()),
+                ("b".to_string(), "2".to_string()),
+                ("c".to_string(), "3".to_string()),
+            ]
+        );
+
+        // `pop()` removes from the end (last inserted entry first).
+        assert_eq!(map.pop().unwrap().0.as_str().unwrap(), "c");
+        assert_eq!(map.pop().unwrap().0.as_str().unwrap(), "b");
+        assert_eq!(map.pop().unwrap().0.as_str().unwrap(), "a");
+        assert!(map.pop().is_none());
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn equality_and_hash_ignore_order() {
+        let mut first = Mapping::new();
+        first.insert(key("a"), key("1"));
+        first.insert(key("b"), key("2"));
+
+        let mut second = Mapping::new();
+        second.insert(key("b"), key("2"));
+        second.insert(key("a"), key("1"));
+
+        assert_eq!(first, second);
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        std::hash::Hash::hash(&first, &mut h1);
+        std::hash::Hash::hash(&second, &mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        let mut different = Mapping::new();
+        different.insert(key("a"), key("1"));
+        different.insert(key("b"), key("3"));
+        assert_ne!(first, different);
+
+        // The debug output preserves insertion order.
+        let debug = format!("{first:?}");
+        assert!(debug.starts_with("Mapping({"), "{debug}");
+        assert!(debug.find("\"a\"").unwrap() < debug.find("\"b\"").unwrap());
+    }
+
+    #[test]
+    fn clone_is_independent() {
+        let mut original = Mapping::new();
+        original.insert(key("a"), key("1"));
+        original.insert(key("b"), key("2"));
+        let clone = original.clone();
+        assert_eq!(original, clone);
+        assert_eq!(clone.get(&key("a")).unwrap().as_str().unwrap(), "1");
+
+        original.pop();
+        original.insert(key("c"), key("3"));
+        assert_eq!(clone.len(), 2);
+        assert!(clone.get(&key("b")).is_some());
+        assert!(original.get(&key("b")).is_none());
+        assert!(original.get(&key("c")).is_some());
+    }
+
+    #[test]
+    fn forced_hash_collisions_are_resolved() {
+        const HASH: u64 = 7;
+        let mut map = Mapping::new();
+        map.insert_with_hash(key("a"), key("1"), HASH);
+        map.insert_with_hash(key("b"), key("2"), HASH);
+        map.insert_with_hash(key("c"), key("3"), HASH);
+
+        // Updating one of the colliding keys keeps its position.
+        map.insert_with_hash(key("b"), key("20"), HASH);
+        assert_eq!(map.len(), 3);
+        for (k, expected) in [("a", "1"), ("b", "20"), ("c", "3")] {
+            assert_eq!(
+                map.get_with_hash(&key(k), HASH).unwrap().as_str().unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            entries(&map),
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "20".to_string()),
+                ("c".to_string(), "3".to_string()),
+            ]
+        );
+
+        // Popping advances each hash chain head correctly.
+        assert_eq!(map.pop_with_hash(HASH).unwrap().0.as_str().unwrap(), "c");
+        assert_eq!(
+            map.get_with_hash(&key("b"), HASH)
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "20"
+        );
+        assert_eq!(map.pop_with_hash(HASH).unwrap().0.as_str().unwrap(), "b");
+        assert!(map.get_with_hash(&key("b"), HASH).is_none());
+        assert_eq!(
+            map.get_with_hash(&key("a"), HASH)
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(map.pop_with_hash(HASH).unwrap().0.as_str().unwrap(), "a");
+        assert!(map.is_empty());
+        assert!(map.index.is_empty());
     }
 }

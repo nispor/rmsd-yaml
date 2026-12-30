@@ -9,7 +9,6 @@ rust-version = "1.88"
 
 
 [dependencies]
-indexmap = "2.13.0"
 log = { version = "0.4.29", features = ["std"] }
 serde = { version = "1.0" }
 
