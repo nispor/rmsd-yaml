@@ -424,10 +424,7 @@ impl Iterator for Deserializer<'_> {
             );
             let result = parser.next_document();
             let consumed = parser.offset();
-            let validation = YamlParser::validate_input_from(
-                &remaining[..consumed],
-                self.start_line,
-            );
+            let validation = parser.take_invalid_char_error();
             (
                 result,
                 consumed,

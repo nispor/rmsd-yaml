@@ -28,8 +28,6 @@ pub(crate) struct StreamingParser<'a> {
     stream_finished: bool,
     in_document: bool,
     root_started: bool,
-    validation_start_offset: usize,
-    validation_start_line: usize,
     document_start_offset: usize,
     document_start_line: usize,
 }
@@ -55,8 +53,6 @@ impl<'a> StreamingParser<'a> {
             stream_finished: false,
             in_document: false,
             root_started: false,
-            validation_start_offset: 0,
-            validation_start_line: start_line,
             document_start_offset: 0,
             document_start_line: start_line,
         })
@@ -88,11 +84,7 @@ impl<'a> StreamingParser<'a> {
                 self.document_start_offset = self.parser.offset();
                 self.document_start_line = self.parser.current_line();
                 if !self.parser.prepare_document()? {
-                    crate::YamlParser::validate_input_from(
-                        &self.input[self.validation_start_offset
-                            ..self.parser.offset()],
-                        self.validation_start_line,
-                    )?;
+                    self.parser.take_invalid_char_error()?;
                     self.stream_finished = true;
                     return Ok(Some(YamlEvent::StreamEnd));
                 }
@@ -164,12 +156,7 @@ impl<'a> StreamingParser<'a> {
     fn finish_current_document(&mut self) -> Result<(), Error> {
         self.parser.reset_document_flags();
         self.parser.finish_document()?;
-        crate::YamlParser::validate_input_from(
-            &self.input[self.document_start_offset..self.parser.offset()],
-            self.document_start_line,
-        )?;
-        self.validation_start_offset = self.parser.offset();
-        self.validation_start_line = self.parser.current_line();
+        self.parser.take_invalid_char_error()?;
         self.drain_parser_events();
         self.in_document = false;
         self.root_started = false;
