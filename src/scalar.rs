@@ -812,7 +812,7 @@ impl<'a> YamlParser<'a> {
         while let Some(line) = self.scanner.peek_line() {
             let pre_pos = self.scanner.done_pos;
             let cur_indent_count =
-                line.chars().take_while(|c| *c == ' ').count();
+                line.bytes().take_while(|b| *b == b' ').count();
 
             // A whitespace-only line only continues the scalar when a
             // real continuation line follows (then it folds into the
@@ -821,7 +821,9 @@ impl<'a> YamlParser<'a> {
             // key). This must be checked before the indentation floor,
             // since empty lines fold regardless of their indentation.
             if !is_first_line
-                && line.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                && line
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             {
                 if self
                     .plain_scalar_continues_after_blank_lines(rest_indent_count)
@@ -910,31 +912,31 @@ impl<'a> YamlParser<'a> {
                 }
             }
 
-            let code = strip_inline_comment(line);
-            if (!self.cur_state().is_block_map_key() || self.in_explicit_key)
-                && find_key_value_separator(code).is_some()
-            {
-                if code.trim_start_matches(' ').starts_with(':') {
-                    // An explicit mapping value line (`: value` on its
-                    // own line) terminates the plain scalar and belongs
-                    // to the surrounding mapping.
-                    break;
+            if !self.cur_state().is_block_map_key() || self.in_explicit_key {
+                let code = strip_inline_comment(line);
+                if find_key_value_separator(code).is_some() {
+                    if code.trim_start_matches(' ').starts_with(':') {
+                        // An explicit mapping value line (`: value` on
+                        // its own line) terminates the plain scalar and
+                        // belongs to the surrounding mapping.
+                        break;
+                    }
+                    // The line is indented enough to continue the plain
+                    // scalar, but `: ` is not allowed inside a plain scalar
+                    // (ns-plain-char excludes `:`). Since the line is too
+                    // deep to be a sibling key of the parent mapping, it
+                    // cannot belong to the parent either: this is an error
+                    // (e.g. `a: 123\n  b: 4`).
+                    return Err(Error::new(
+                        ErrorKind::InvalidImplicitKey,
+                        format!(
+                            "A line that looks like a mapping entry cannot \
+                             continue a plain scalar: {line}"
+                        ),
+                        self.scanner.next_pos,
+                        self.scanner.next_pos,
+                    ));
                 }
-                // The line is indented enough to continue the plain
-                // scalar, but `: ` is not allowed inside a plain scalar
-                // (ns-plain-char excludes `:`). Since the line is too
-                // deep to be a sibling key of the parent mapping, it
-                // cannot belong to the parent either: this is an error
-                // (e.g. `a: 123\n  b: 4`).
-                return Err(Error::new(
-                    ErrorKind::InvalidImplicitKey,
-                    format!(
-                        "A line that looks like a mapping entry cannot \
-                         continue a plain scalar: {line}"
-                    ),
-                    self.scanner.next_pos,
-                    self.scanner.next_pos,
-                ));
             }
 
             if first_line && trimmed.starts_with("!") {
@@ -965,10 +967,15 @@ impl<'a> YamlParser<'a> {
             // portion matters for validation: the value after `: `
             // may legitimately contain flow indicators (e.g.
             // `a: {x: 1}`).
-            let validation_line = if self.cur_state().is_block_map_key()
-                && !self.in_explicit_key
-            {
-                if let Some(offset) = find_key_value_separator(line) {
+            let implicit_key =
+                self.cur_state().is_block_map_key() && !self.in_explicit_key;
+            let key_separator = if implicit_key {
+                find_key_value_separator(line)
+            } else {
+                None
+            };
+            let validation_line = if implicit_key {
+                if let Some(offset) = key_separator {
                     &line[..offset]
                 } else if let Some(stripped) = line.strip_suffix(':') {
                     stripped
@@ -980,11 +987,11 @@ impl<'a> YamlParser<'a> {
             };
             self.validate_plain_scalar(validation_line, first_line, line)?;
 
-            if self.cur_state().is_block_map_key() && !self.in_explicit_key {
+            if implicit_key {
                 // YAML 1.2.2 SPEC, 7.3.3. Plain Style:
                 //      Plain scalars are further restricted to a single line
                 //      when contained inside an implicit key.
-                if let Some(offset) = find_key_value_separator(line) {
+                if let Some(offset) = key_separator {
                     self.scanner.advance_offset(offset);
                     self.push_event(YamlEvent::Scalar(
                         anchor,
@@ -998,7 +1005,8 @@ impl<'a> YamlParser<'a> {
                     ));
                     return Ok(());
                 } else if line.ends_with(":")
-                    && let Some(offset) = line.find(":")
+                    && let Some(offset) =
+                        line.as_bytes().iter().position(|&b| b == b':')
                 {
                     self.scanner.advance_offset(offset);
                     if line == ":" {

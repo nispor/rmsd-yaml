@@ -931,14 +931,13 @@ impl<'a> YamlParser<'a> {
         result
     }
 
-    fn classify_node_start_uncached(
+    fn peek_content_line(
         &mut self,
         first_indent_count: usize,
-        rest_indent_count: usize,
-    ) -> Result<NodeStart, Error> {
+    ) -> Result<Option<(&'a str, usize)>, Error> {
         let (line, indent_count) = loop {
             let Some(line) = self.scanner.peek_line() else {
-                return Ok(NodeStart::Empty);
+                return Ok(None);
             };
             let indent_count = line.bytes().take_while(|b| *b == b' ').count();
             let trimmed = line[indent_count..].trim_start_matches('\t');
@@ -952,7 +951,7 @@ impl<'a> YamlParser<'a> {
         };
         if indent_count < first_indent_count {
             if self.cur_state().is_container() {
-                return Ok(NodeStart::Empty);
+                return Ok(None);
             }
             return Err(Error::new(
                 ErrorKind::LessIndentedWithoutParent,
@@ -961,6 +960,94 @@ impl<'a> YamlParser<'a> {
                 self.scanner.next_pos,
             ));
         }
+        Ok(Some((line, indent_count)))
+    }
+
+    /// Classify an implicit block-map key. Most keys are plain scalars,
+    /// so avoid the full node-start classification for the common case.
+    pub(crate) fn classify_key_start(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+    ) -> Result<NodeStart, Error> {
+        let Some((line, indent_count)) =
+            self.peek_content_line(first_indent_count)?
+        else {
+            return Ok(NodeStart::Empty);
+        };
+        let trimmed = &line[indent_count..];
+        if !trimmed.starts_with('\t') {
+            let code = strip_inline_comment(trimmed);
+            match code.as_bytes().first().copied() {
+                Some(b) if b.is_ascii_alphanumeric() || b == b'_' => {
+                    return Ok(NodeStart::PlainScalar);
+                }
+                Some(b'\'') | Some(b'"') => {
+                    return Ok(NodeStart::QuotedScalar);
+                }
+                Some(b'*') => return Ok(NodeStart::Alias),
+                Some(b'[') => return Ok(NodeStart::FlowSequence),
+                Some(b'{') => return Ok(NodeStart::FlowMap),
+                _ => {}
+            }
+        }
+        let node_start = self.classify_node_start_uncached(
+            first_indent_count,
+            rest_indent_count,
+        )?;
+        Ok(match node_start {
+            NodeStart::BlockMap {
+                trigger: BlockMapTrigger::QuotedKey,
+                ..
+            } => NodeStart::QuotedScalar,
+            NodeStart::BlockMap {
+                trigger:
+                    BlockMapTrigger::AliasKey
+                    | BlockMapTrigger::Separator
+                    | BlockMapTrigger::TrailingColon,
+                ..
+            } => {
+                let starts_with_alias = self
+                    .scanner
+                    .peek_line()
+                    .map(|line| line.trim_start_matches(' ').starts_with('*'))
+                    .unwrap_or(false);
+                if starts_with_alias {
+                    NodeStart::Alias
+                } else {
+                    NodeStart::PlainScalar
+                }
+            }
+            NodeStart::BlockMap {
+                trigger: BlockMapTrigger::FlowKey,
+                ..
+            } => {
+                let indent_count = self
+                    .scanner
+                    .peek_line()
+                    .map(|line| line.chars().take_while(|c| *c == ' ').count())
+                    .unwrap_or(0);
+                let remaining = &self.scanner.remains()[indent_count..];
+                if remaining.starts_with('[') {
+                    NodeStart::FlowSequence
+                } else {
+                    NodeStart::FlowMap
+                }
+            }
+            other => other,
+        })
+    }
+
+    fn classify_node_start_uncached(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+    ) -> Result<NodeStart, Error> {
+        let Some((line, indent_count)) =
+            self.peek_content_line(first_indent_count)?
+        else {
+            return Ok(NodeStart::Empty);
+        };
 
         let trimmed = &line[indent_count..];
         let code = strip_inline_comment(trimmed);

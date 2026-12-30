@@ -219,62 +219,15 @@ impl<'a> StreamingParser<'a> {
                 trimmed.starts_with('&') || trimmed.starts_with('!')
             })
             .unwrap_or(false);
-        let mut node_start = if starts_with_properties {
+        let node_start = if starts_with_properties {
             NodeStart::Properties
+        } else if mode == NodeMode::ImplicitKey {
+            self.parser
+                .classify_key_start(first_indent_count, rest_indent_count)?
         } else {
             self.parser
                 .classify_node_start(first_indent_count, rest_indent_count)?
         };
-        if mode == NodeMode::ImplicitKey {
-            node_start = match node_start {
-                NodeStart::BlockMap {
-                    trigger: BlockMapTrigger::QuotedKey,
-                    ..
-                } => NodeStart::QuotedScalar,
-                NodeStart::BlockMap {
-                    trigger:
-                        BlockMapTrigger::AliasKey
-                        | BlockMapTrigger::Separator
-                        | BlockMapTrigger::TrailingColon,
-                    ..
-                } => {
-                    let starts_with_alias = self
-                        .parser
-                        .scanner
-                        .peek_line()
-                        .map(|line| {
-                            line.trim_start_matches(' ').starts_with('*')
-                        })
-                        .unwrap_or(false);
-                    if starts_with_alias {
-                        NodeStart::Alias
-                    } else {
-                        NodeStart::PlainScalar
-                    }
-                }
-                NodeStart::BlockMap {
-                    trigger: BlockMapTrigger::FlowKey,
-                    ..
-                } => {
-                    let indent_count = self
-                        .parser
-                        .scanner
-                        .peek_line()
-                        .map(|line| {
-                            line.chars().take_while(|c| *c == ' ').count()
-                        })
-                        .unwrap_or(0);
-                    let remaining =
-                        &self.parser.scanner.remains()[indent_count..];
-                    if remaining.starts_with('[') {
-                        NodeStart::FlowSequence
-                    } else {
-                        NodeStart::FlowMap
-                    }
-                }
-                other => other,
-            };
-        }
 
         match node_start {
             NodeStart::BlockSequence { indent_count } => {
