@@ -517,7 +517,17 @@ impl<'a> YamlParser<'a> {
     ) -> Result<(), Error> {
         let start_pos = self.scanner.next_pos;
         let mut ret = String::new();
-        'scalar: while let Some(c) = self.scanner.peek_char() {
+        'scalar: loop {
+            let run = self.scanner.take_ascii_run(|b| {
+                !matches!(b, b',' | b']' | b'}' | b':' | b'#' | b'\n' | b'\r')
+            });
+            if !run.is_empty() {
+                ret.push_str(run);
+                continue;
+            }
+            let Some(c) = self.scanner.peek_char() else {
+                break;
+            };
             match c {
                 ',' | ']' | '}' => break,
                 ':' => {
