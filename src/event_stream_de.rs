@@ -420,14 +420,17 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
         }
     }
 
-    fn scalar_value(event: &YamlEvent) -> Option<Value> {
-        let YamlEvent::Scalar(anchor, tag, value, style, start, end) = event
-        else {
-            return None;
-        };
-        let mut scalar_style = Some(*style);
-        if let Some(tag) = tag {
-            match tag.as_str() {
+    fn scalar_value_from_parts(
+        anchor: Option<String>,
+        tag: Option<String>,
+        value: String,
+        style: YamlScalarStyle,
+        start: YamlPosition,
+        end: YamlPosition,
+    ) -> Value {
+        let mut scalar_style = Some(style);
+        if let Some(tag) = tag.as_deref() {
+            match tag {
                 "<tag:yaml.org,2002:str>" | "<!>" => {
                     scalar_style = Some(YamlScalarStyle::SingleQuoted);
                 }
@@ -440,16 +443,43 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
                 _ => {}
             }
         }
-        Some(Value {
-            data: ValueData::String(value.clone()),
-            start: *start,
-            end: *end,
+        Value {
+            data: ValueData::String(value),
+            start,
+            end,
             meta: ValueMeta {
                 scalar_style,
-                anchor: anchor.clone(),
+                anchor,
                 ..Default::default()
             },
-        })
+        }
+    }
+
+    fn scalar_value(event: &YamlEvent) -> Option<Value> {
+        let YamlEvent::Scalar(anchor, tag, value, style, start, end) = event
+        else {
+            return None;
+        };
+        Some(Self::scalar_value_from_parts(
+            anchor.clone(),
+            tag.clone(),
+            value.clone(),
+            *style,
+            *start,
+            *end,
+        ))
+    }
+
+    fn scalar_value_owned(event: Rc<YamlEvent>) -> Option<Value> {
+        match Rc::try_unwrap(event) {
+            Ok(YamlEvent::Scalar(anchor, tag, value, style, start, end)) => {
+                Some(Self::scalar_value_from_parts(
+                    anchor, tag, value, style, start, end,
+                ))
+            }
+            Ok(_) => None,
+            Err(event) => Self::scalar_value(&event),
+        }
     }
 
     fn charge_node(&self, event: &YamlEvent) -> Result<(), Error> {
@@ -534,8 +564,9 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
             return Err(self.unexpected(expected));
         }
         self.charge_node(&event)?;
-        let value = Self::scalar_value(&event).expect("checked scalar event");
         self.advance()?;
+        let value =
+            Self::scalar_value_owned(event).expect("checked scalar event");
         Ok(value)
     }
 
@@ -565,9 +596,9 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
     where
         V: Visitor<'de>,
     {
-        let value = Self::scalar_value(&event).expect("event is a scalar");
         self.charge_node(&event)?;
         self.advance()?;
+        let value = Self::scalar_value_owned(event).expect("event is a scalar");
         if value.is_null() {
             visitor.visit_unit()
         } else if value.is_bool() {
@@ -579,7 +610,10 @@ impl<'src, 'de> StreamEventDeserializer<'src, 'de> {
         } else if value.is_float() {
             visitor.visit_f64(value.as_f64()?)
         } else {
-            visitor.visit_str(value.as_str()?)
+            match value.data {
+                ValueData::String(value) => visitor.visit_string(value),
+                _ => unreachable!("scalar values always hold string data"),
+            }
         }
     }
 
@@ -744,8 +778,15 @@ impl<'de, 'src> de::Deserializer<'de>
             self.advance()?;
             return visitor.visit_borrowed_str(borrowed);
         }
-        let value = self.take_scalar("a string")?;
-        visitor.visit_str(value.as_str()?)
+        if matches!(event.as_ref(), YamlEvent::Scalar(..)) {
+            self.charge_node(&event)?;
+            self.advance()?;
+            let YamlEvent::Scalar(_, _, value, ..) = event.as_ref() else {
+                unreachable!("checked scalar event");
+            };
+            return visitor.visit_str(value);
+        }
+        Err(self.unexpected("a string"))
     }
 
     fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Error>
@@ -753,7 +794,10 @@ impl<'de, 'src> de::Deserializer<'de>
         V: Visitor<'de>,
     {
         let value = self.take_scalar("a string")?;
-        visitor.visit_string(value.as_str()?.to_string())
+        match value.data {
+            ValueData::String(value) => visitor.visit_string(value),
+            _ => unreachable!("scalar values always hold string data"),
+        }
     }
 
     fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Error>
