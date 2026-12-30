@@ -2274,6 +2274,9 @@ pub(crate) fn is_document_start_marker(line: &str) -> bool {
 /// Used only for structural lookahead, never to change what the scalar
 /// scanners see.
 pub(crate) fn strip_inline_comment(line: &str) -> &str {
+    if !line.contains('#') {
+        return line.trim_end_matches([' ', '\t']);
+    }
     let mut prev = '\0';
     let mut in_single = false;
     let mut in_double = false;
