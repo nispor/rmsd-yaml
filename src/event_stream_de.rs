@@ -182,12 +182,14 @@ impl<'a> EventCursor<'a> {
     }
 
     pub(crate) fn advance(&self) -> Result<Option<Rc<YamlEvent>>, Error> {
-        let event = self.peek()?;
-        if let Some(event) = &event {
-            self.current.borrow_mut().take();
-            if self.observe_anchors {
-                self.anchors.borrow_mut().observe(event);
-            }
+        let event = match self.current.borrow_mut().take() {
+            Some(event) => Some(event),
+            None => self.source.borrow_mut().next_event()?,
+        };
+        if let Some(event) = &event
+            && self.observe_anchors
+        {
+            self.anchors.borrow_mut().observe(event);
         }
         Ok(event)
     }

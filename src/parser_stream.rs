@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::VecDeque;
-
 use crate::{
     Error, ErrorKind, YamlCollectionStyle, YamlEvent, YamlParser, YamlPosition,
     YamlScalarStyle, YamlState,
@@ -23,7 +21,9 @@ pub(crate) struct StreamingParser<'a> {
     input: &'a str,
     parser: YamlParser<'a>,
     frames: Vec<Frame>,
-    pending: VecDeque<YamlEvent>,
+    // Pending events are stored in reverse order so the next event is
+    // always at the top of the stack.
+    pending: Vec<YamlEvent>,
     stream_started: bool,
     stream_finished: bool,
     in_document: bool,
@@ -48,7 +48,7 @@ impl<'a> StreamingParser<'a> {
             input,
             parser,
             frames: Vec::new(),
-            pending: VecDeque::new(),
+            pending: Vec::new(),
             stream_started: false,
             stream_finished: false,
             in_document: false,
@@ -64,11 +64,11 @@ impl<'a> StreamingParser<'a> {
 
     pub(crate) fn next_event(&mut self) -> Result<Option<YamlEvent>, Error> {
         loop {
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(event) = self.pending.pop() {
                 return Ok(Some(event));
             }
             self.drain_parser_events();
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(event) = self.pending.pop() {
                 return Ok(Some(event));
             }
 
@@ -509,7 +509,7 @@ impl<'a> StreamingParser<'a> {
     }
 
     fn drain_parser_events(&mut self) {
-        self.parser.drain_events_into(&mut self.pending);
+        self.parser.drain_events_reversed_into(&mut self.pending);
     }
 
     fn start_flow_node(
