@@ -1011,7 +1011,7 @@ impl<'de, 'src> de::Deserializer<'de>
             let access = StreamMapAccess {
                 cursor: child,
                 path: self.path.clone(),
-                current_key_path: None,
+                current_key: None,
                 empty: false,
             };
             let value = visitor.visit_map(access)?;
@@ -1027,7 +1027,7 @@ impl<'de, 'src> de::Deserializer<'de>
                 let access = StreamMapAccess {
                     cursor: self.child(),
                     path: self.path.clone(),
-                    current_key_path: None,
+                    current_key: None,
                     empty: true,
                 };
                 return visitor.visit_map(access);
@@ -1097,6 +1097,16 @@ struct StreamSeqAccess<'src, 'de> {
     empty: bool,
 }
 
+impl<'src, 'de> StreamSeqAccess<'src, 'de> {
+    fn element_path(&self, index: usize) -> String {
+        let mut path = self.path.clone();
+        path.push('[');
+        path.push_str(&index.to_string());
+        path.push(']');
+        path
+    }
+}
+
 impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src, 'de> {
     type Error = Error;
 
@@ -1116,14 +1126,17 @@ impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src, 'de> {
         if matches!(event.as_ref(), YamlEvent::SequenceEnd(_)) {
             return Ok(None);
         }
+        let eager_path =
+            !matches!(event.as_ref(), YamlEvent::Scalar(_, None, ..));
         let before = Some(event);
-        let mut path = self.path.clone();
-        path.push('[');
-        path.push_str(&self.index.to_string());
-        path.push(']');
-        let old_path = std::mem::replace(&mut self.cursor.path, path.clone());
+        let index = self.index;
+        let old_path = eager_path.then(|| {
+            let path = self.element_path(index);
+            std::mem::replace(&mut self.cursor.path, path)
+        });
         let result = seed.deserialize(&mut self.cursor);
-        self.cursor.path = old_path;
+        let used_path =
+            old_path.map(|old| std::mem::replace(&mut self.cursor.path, old));
         self.index += 1;
         if result.is_ok()
             && self
@@ -1137,7 +1150,13 @@ impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src, 'de> {
                     .to_string(),
             ));
         }
-        result.map_err(|error| error.with_path(&path)).map(Some)
+        result
+            .map_err(|error| {
+                let path =
+                    used_path.unwrap_or_else(|| self.element_path(index));
+                error.with_path(&path)
+            })
+            .map(Some)
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -1145,29 +1164,61 @@ impl<'de, 'src> SeqAccess<'de> for StreamSeqAccess<'src, 'de> {
     }
 }
 
+enum CurrentKey {
+    Event(Rc<YamlEvent>),
+    AliasText(String),
+}
+
 struct StreamMapAccess<'src, 'de> {
     cursor: StreamEventDeserializer<'src, 'de>,
     path: String,
-    current_key_path: Option<String>,
+    current_key: Option<CurrentKey>,
     empty: bool,
 }
 
 impl<'src, 'de> StreamMapAccess<'src, 'de> {
-    fn key_text(cursor: &StreamEventDeserializer<'src, 'de>) -> Option<String> {
-        match cursor.peek().ok()??.as_ref() {
-            YamlEvent::Scalar(_, _, value, ..) => Some(value.clone()),
+    fn key_path_source(
+        cursor: &StreamEventDeserializer<'src, 'de>,
+        event: &Rc<YamlEvent>,
+    ) -> Option<CurrentKey> {
+        match event.as_ref() {
+            YamlEvent::Scalar(..) => Some(CurrentKey::Event(Rc::clone(event))),
             YamlEvent::Alias(name, pos) => {
                 let alias = cursor.with_cursor(
                     cursor.cursor.alias_cursor(name, *pos).ok()?,
                     false,
                 );
                 match alias.peek().ok()??.as_ref() {
-                    YamlEvent::Scalar(_, _, value, ..) => Some(value.clone()),
+                    YamlEvent::Scalar(_, _, value, ..) => {
+                        Some(CurrentKey::AliasText(value.clone()))
+                    }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    fn value_path(&self, key: Option<&CurrentKey>) -> String {
+        let key_text = key.and_then(|key| match key {
+            CurrentKey::Event(event) => match event.as_ref() {
+                YamlEvent::Scalar(_, _, value, ..) => Some(value.as_str()),
+                _ => None,
+            },
+            CurrentKey::AliasText(text) => Some(text.as_str()),
+        });
+        let Some(key_text) = key_text else {
+            return self.path.clone();
+        };
+        if self.path.is_empty() {
+            return key_text.to_string();
+        }
+        let mut path =
+            String::with_capacity(self.path.len() + 1 + key_text.len());
+        path.push_str(&self.path);
+        path.push('.');
+        path.push_str(key_text);
+        path
     }
 }
 
@@ -1187,12 +1238,12 @@ impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src, 'de> {
         if matches!(event.as_ref(), YamlEvent::MapEnd(_)) {
             return Ok(None);
         }
+        let current_key = Self::key_path_source(&self.cursor, &event);
         let before = Some(event);
-        let key_path = Self::key_text(&self.cursor);
         let old_path = std::mem::take(&mut self.cursor.path);
         let result = seed.deserialize(&mut self.cursor);
         self.cursor.path = old_path;
-        self.current_key_path = key_path;
+        self.current_key = current_key;
         if result.is_ok()
             && self
                 .cursor
@@ -1220,31 +1271,34 @@ impl<'de, 'src> MapAccess<'de> for StreamMapAccess<'src, 'de> {
                 YamlPosition::EOF,
             ));
         }
-        if self.cursor.peek()?.is_none()
-            || self.cursor.peek()?.is_some_and(|event| {
-                matches!(event.as_ref(), YamlEvent::MapEnd(_))
-            })
-        {
-            return Err(Error::new(
-                ErrorKind::UnexpectedYamlNodeType,
-                "Expecting a map value, but none".to_string(),
-                YamlPosition::EOF,
-                YamlPosition::EOF,
-            ));
-        }
-        let mut path = self.path.clone();
-        if let Some(key) = self.current_key_path.take() {
-            if path.is_empty() {
-                path = key;
-            } else {
-                path.push('.');
-                path.push_str(&key);
+        let event = match self.cursor.peek()? {
+            Some(event) if !matches!(event.as_ref(), YamlEvent::MapEnd(_)) => {
+                event
             }
-        }
-        let old_path = std::mem::replace(&mut self.cursor.path, path.clone());
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedYamlNodeType,
+                    "Expecting a map value, but none".to_string(),
+                    YamlPosition::EOF,
+                    YamlPosition::EOF,
+                ));
+            }
+        };
+        let key = self.current_key.take();
+        let eager_path =
+            !matches!(event.as_ref(), YamlEvent::Scalar(_, None, ..));
+        let old_path = eager_path.then(|| {
+            let path = self.value_path(key.as_ref());
+            std::mem::replace(&mut self.cursor.path, path)
+        });
         let result = seed.deserialize(&mut self.cursor);
-        self.cursor.path = old_path;
-        result.map_err(|error| error.with_path(&path))
+        let used_path =
+            old_path.map(|old| std::mem::replace(&mut self.cursor.path, old));
+        result.map_err(|error| {
+            let path =
+                used_path.unwrap_or_else(|| self.value_path(key.as_ref()));
+            error.with_path(&path)
+        })
     }
 
     fn size_hint(&self) -> Option<usize> {
