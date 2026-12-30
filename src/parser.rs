@@ -2228,7 +2228,20 @@ pub(crate) fn flow_collection_is_key(trimmed: &str) -> bool {
 /// A trailing `:` (key with no value) is handled separately by the
 /// callers.
 pub(crate) fn find_key_value_separator(line: &str) -> Option<usize> {
-    line.find(": ").or_else(|| line.find(":\t"))
+    let bytes = line.as_bytes();
+    let mut first_tab = None;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b':' {
+            match bytes[i + 1] {
+                b' ' => return Some(i),
+                b'\t' if first_tab.is_none() => first_tab = Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    first_tab
 }
 
 /// Whether `line` starts (at column 0) with the `---` or `...` marker
