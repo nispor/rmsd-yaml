@@ -71,6 +71,19 @@ pub(crate) struct YamlParser<'a> {
     /// `check_flow_line_start`, so repeated flow entries on the same line
     /// do not rescan the rest of the line.
     flow_line_checked: Cell<Option<usize>>,
+    /// Cache for `classify_node_start` when the parser asks for the same
+    /// node start twice without moving the scanner (e.g. validating a
+    /// mapping value and then dispatching it).
+    node_start_cache: Cell<Option<NodeStartCache>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NodeStartCache {
+    offset: usize,
+    state: YamlState,
+    first_indent_count: usize,
+    rest_indent_count: usize,
+    result: NodeStart,
 }
 
 /// Maximum supported YAML node nesting depth (block or flow). Chosen
@@ -344,6 +357,7 @@ impl<'a> YamlParser<'a> {
             depth: 0,
             max_depth,
             flow_line_checked: Cell::new(None),
+            node_start_cache: Cell::new(None),
         }
     }
 
@@ -912,22 +926,51 @@ impl<'a> YamlParser<'a> {
         first_indent_count: usize,
         rest_indent_count: usize,
     ) -> Result<NodeStart, Error> {
-        while let Some(line) = self.scanner.peek_line() {
-            let trimmed = line.trim_start_matches([' ', '\t']);
-            let indent_count = line.chars().take_while(|c| *c == ' ').count();
+        let offset = self.scanner.offset();
+        let state = *self.cur_state();
+        if let Some(cache) = self.node_start_cache.get()
+            && cache.offset == offset
+            && cache.state == state
+            && cache.first_indent_count == first_indent_count
+            && cache.rest_indent_count == rest_indent_count
+        {
+            return Ok(cache.result);
+        }
+        let result = self.classify_node_start_uncached(
+            first_indent_count,
+            rest_indent_count,
+        );
+        if let Ok(result) = result {
+            self.node_start_cache.set(Some(NodeStartCache {
+                offset,
+                state,
+                first_indent_count,
+                rest_indent_count,
+                result,
+            }));
+        }
+        result
+    }
+
+    fn classify_node_start_uncached(
+        &mut self,
+        first_indent_count: usize,
+        rest_indent_count: usize,
+    ) -> Result<NodeStart, Error> {
+        let (line, indent_count) = loop {
+            let Some(line) = self.scanner.peek_line() else {
+                return Ok(NodeStart::Empty);
+            };
+            let indent_count = line.bytes().take_while(|b| *b == b' ').count();
+            let trimmed = line[indent_count..].trim_start_matches('\t');
             if (trimmed.is_empty() && indent_count <= first_indent_count)
                 || trimmed.starts_with('#')
             {
                 self.scanner.advance_till_linebreak();
             } else {
-                break;
+                break (line, indent_count);
             }
-        }
-
-        let Some(line) = self.scanner.peek_line() else {
-            return Ok(NodeStart::Empty);
         };
-        let indent_count = line.chars().take_while(|c| *c == ' ').count();
         if indent_count < first_indent_count {
             if self.cur_state().is_container() {
                 return Ok(NodeStart::Empty);
@@ -940,10 +983,10 @@ impl<'a> YamlParser<'a> {
             ));
         }
 
-        let trimmed = line.trim_start_matches(' ');
+        let trimmed = &line[indent_count..];
         let code = strip_inline_comment(trimmed);
         if trimmed.starts_with('\t') {
-            let after_tabs = line.trim_start_matches([' ', '\t']);
+            let after_tabs = trimmed.trim_start_matches('\t');
             if tab_content_is_block_node(after_tabs) {
                 return Err(Error::new(
                     ErrorKind::InvalidStartOfToken,
@@ -953,8 +996,7 @@ impl<'a> YamlParser<'a> {
                     self.scanner.next_pos,
                 ));
             }
-            let leading =
-                line.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
+            let leading = line.len() - after_tabs.len();
             self.scanner.advance(leading);
             return Ok(NodeStart::TabsConsumed);
         }
