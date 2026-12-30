@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    cell::Cell,
-    cmp::max,
-    collections::{HashMap, VecDeque},
-};
+use std::{cell::Cell, cmp::max, collections::HashMap};
 
 use crate::{
     Error, ErrorKind, YamlEvent, YamlPosition, YamlScalarStyle, YamlScanner,
@@ -382,11 +378,13 @@ impl<'a> YamlParser<'a> {
         Self::new_validated(input, max_depth, true, start_line)
     }
 
-    pub(crate) fn drain_events_into(
+    pub(crate) fn drain_events_reversed_into(
         &mut self,
-        target: &mut VecDeque<YamlEvent>,
+        target: &mut Vec<YamlEvent>,
     ) {
-        target.extend(self.events.drain(..));
+        while let Some(event) = self.events.pop() {
+            target.push(event);
+        }
     }
 
     /// Like [`Self::parse_to_events`], but nodes nested deeper than
