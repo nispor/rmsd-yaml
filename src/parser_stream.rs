@@ -569,8 +569,7 @@ impl<'a> StreamingParser<'a> {
     }
 
     fn drain_parser_events(&mut self) {
-        let events = self.parser.take_all_events();
-        self.pending.extend(events);
+        self.parser.drain_events_into(&mut self.pending);
     }
 
     fn start_flow_node(
