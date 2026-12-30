@@ -11,6 +11,7 @@ pub(crate) struct YamlScanner<'a> {
     iter: CharIndices<'a>,
     pub(crate) next_pos: YamlPosition,
     pub(crate) done_pos: YamlPosition,
+    invalid_char: Option<(YamlPosition, char)>,
 }
 
 impl<'a> YamlScanner<'a> {
@@ -31,6 +32,7 @@ impl<'a> YamlScanner<'a> {
             } else {
                 YamlPosition::new(start_line, 0)
             },
+            invalid_char: None,
         }
     }
 
@@ -147,6 +149,9 @@ impl<'a> YamlScanner<'a> {
     pub(crate) fn next_char(&mut self) -> Option<char> {
         let c = self.iter.next()?.1;
         log::trace!("next char {:?}", c);
+        if self.invalid_char.is_none() && !is_yaml_printable(c) {
+            self.invalid_char = Some((self.next_pos, c));
+        }
         // Windows use `\r\n` for single line break, so we should not increase
         // line number if found `\r` and next one is `\n`.
         if c == '\n' || (c == '\r' && self.peek_char() != Some('\n')) {
@@ -160,6 +165,22 @@ impl<'a> YamlScanner<'a> {
         }
 
         Some(c)
+    }
+
+    pub(crate) fn take_invalid_char_error(&mut self) -> Result<(), Error> {
+        let Some((pos, c)) = self.invalid_char.take() else {
+            return Ok(());
+        };
+        Err(Error::new(
+            ErrorKind::InvalidCharacter,
+            format!(
+                "Raw character U+{:04X} is not allowed in a YAML stream; use \
+                 an escape sequence",
+                c as u32
+            ),
+            pos,
+            pos,
+        ))
     }
 
     /// Skip spaces, line breaks and comments. Used within flow
@@ -233,4 +254,19 @@ impl<'a> YamlScanner<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `c` belongs to YAML's printable character set (YAML 1.2.2
+/// SPEC, production [1] `c-printable`).
+fn is_yaml_printable(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\r'
+            | '\u{20}'..='\u{7E}'
+            | '\u{85}'
+            | '\u{A0}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
 }
