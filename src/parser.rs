@@ -1378,11 +1378,18 @@ impl<'a> YamlParser<'a> {
                 rest_after_first.split([' ', '\t']).next().unwrap_or("");
             let is_prop_second =
                 second_token.starts_with('!') || second_token.starts_with('&');
+            // Properties on a following line may belong to an implicit
+            // mapping key of this node rather than to the node itself
+            // (e.g. `&node\n&key key: value`). On the same line as the
+            // property just consumed they are duplicate properties of
+            // the same node, so let the checks below reject them instead
+            // of breaking without consuming any input.
             if (anchor.is_some() || tag.is_some())
                 && is_prop_first
                 && is_prop_second
                 && (property_trimmed.contains(": ")
                     || property_trimmed.ends_with(':'))
+                && self.scanner.done_pos.line != self.scanner.next_pos.line
             {
                 property_found = true;
                 break;
@@ -1399,9 +1406,16 @@ impl<'a> YamlParser<'a> {
                 } else if let Some(after_anchor) =
                     property_trimmed.split_once([' ', '\t'])
                 {
+                    // A second anchor is allowed when it belongs to an
+                    // implicit mapping key on a following line of the
+                    // anchored node, e.g.
+                    //      &node
+                    //      &key key: value
                     let after_anchor = after_anchor.1.trim_start_matches(' ');
-                    if after_anchor.contains(": ")
-                        || after_anchor.ends_with(':')
+                    if (after_anchor.contains(": ")
+                        || after_anchor.ends_with(':'))
+                        && self.scanner.done_pos.line
+                            != self.scanner.next_pos.line
                     {
                         property_found = true;
                         break;
@@ -1874,6 +1888,8 @@ impl<'a> YamlParser<'a> {
                         && is_prop_second
                         && (property_trimmed.contains(": ")
                             || property_trimmed.ends_with(':'))
+                        && self.scanner.done_pos.line
+                            != self.scanner.next_pos.line
                     {
                         property_found = true;
                         break;
@@ -1887,14 +1903,16 @@ impl<'a> YamlParser<'a> {
                             property_trimmed.split_once([' ', '\t'])
                         {
                             // A second anchor is allowed when it belongs
-                            // to an implicit mapping key of the anchored
-                            // node, e.g.
+                            // to an implicit mapping key on a following
+                            // line of the anchored node, e.g.
                             //      &node
                             //      &key key: value
                             let after_anchor =
                                 after_anchor.1.trim_start_matches(' ');
-                            if after_anchor.contains(": ")
-                                || after_anchor.ends_with(':')
+                            if (after_anchor.contains(": ")
+                                || after_anchor.ends_with(':'))
+                                && self.scanner.done_pos.line
+                                    != self.scanner.next_pos.line
                             {
                                 property_found = true;
                                 break;
