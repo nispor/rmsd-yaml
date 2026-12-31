@@ -23,28 +23,14 @@ jobs:
           rustup update nightly
           cargo install cargo-fuzz --locked
 
-      - name: Build fuzz targets
-        run: cargo fuzz build
-
       # `fuzz/seeds` is a small, git-tracked corpus of deeply nested
       # and chained-alias/anchor inputs (see `fuzz/seeds/README.md`)
       # that gives mutation a head start towards the shapes 1.1/1.2
       # guard against, instead of discovering them from scratch.
       # `fuzz/corpus/<target>` is the (gitignored) read-write corpus
       # dir that new coverage-increasing inputs get minimized into.
-      - name: Create local corpus directories
-        run: mkdir -p fuzz/corpus/from_str fuzz/corpus/from_reader
-
       # Short smoke runs: the full coverage comes from the deterministic
-      # `tests::fuzz` smoke tests in `cargo test` plus manual
-      # `cargo fuzz run` sessions. Any panic, hang or OOM aborts the
-      # fuzzer and fails the job.
-      - name: Fuzz from_str (random characters)
-        run: |
-          cargo fuzz run from_str fuzz/corpus/from_str fuzz/seeds \
-            -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048
-
-      - name: Fuzz from_reader (raw binary input)
-        run: |
-          cargo fuzz run from_reader fuzz/corpus/from_reader fuzz/seeds \
-            -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048
+      # `tests::fuzz` smoke tests plus manual `cargo fuzz run` sessions.
+      # Any panic, hang or OOM aborts the fuzzer and fails the job.
+      - name: Fuzz
+        run: make fuzz
