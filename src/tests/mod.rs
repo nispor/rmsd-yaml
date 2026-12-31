@@ -5,6 +5,7 @@ mod edge_cases;
 mod error;
 mod fuzz;
 mod map;
+mod node_properties;
 mod scalar;
 mod sequence;
 mod serializer;
