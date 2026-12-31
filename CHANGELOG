@@ -1,4 +1,31 @@
 # Changelog
+## [0.3.1] - 2026-12-31
+### Breaking changes
+ - N/A
+
+### New features
+ - N/A
+
+### Bug fixes
+ - parser: Fix quadratic parsing of large documents and add a performance
+   benchmark harness. (2cb053e)
+ - parser: Reject duplicate same-line node properties instead of overflowing
+   the stack. (3fa1547)
+
+### Performance
+ - parser: Bulk-scan printable ASCII, cache and streamline node-start
+   classification, scan key separators directly over bytes, fast-path
+   comment stripping and implicit key classification, and drain events
+   directly into the pending queue. (40aba49, db81a14, dc436ad, fe6f08f,
+   43446cb, f69a3e4, eb2f385)
+ - deserializer: Take ownership of scalar event strings and build error paths
+   lazily. (6c548c3, c4846ff)
+ - scanner: Validate printable characters during scanning instead of a
+   separate whole-document validation pass. (c4c23d0)
+ - map: Remove the `indexmap` dependency and replace `Mapping` internals with
+   an insertion-ordered entry list and identity-hashed key index. (4478aa8,
+   6128027)
+
 ## [0.3.0] - 2026-12-06
 ### Breaking changes
  - `ErrorKind` is now `#[non_exhaustive]`; `Io` and `InvalidUtf8` were
