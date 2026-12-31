@@ -25,4 +25,4 @@ jobs:
           rustup update stable
 
       - name: Test
-        run: cargo test
+        run: make check

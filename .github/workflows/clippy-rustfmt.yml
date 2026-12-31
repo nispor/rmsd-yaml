@@ -24,8 +24,5 @@ jobs:
           rustup update nightly
           rustup component add rustfmt clippy
 
-      - name: rustfmt
-        run: cargo fmt --all -- --check
-
-      - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Lint
+        run: make lint

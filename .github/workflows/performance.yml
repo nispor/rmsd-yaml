@@ -26,4 +26,4 @@ jobs:
           rustup update stable
 
       - name: Performance benchmark
-        run: cargo bench --bench performance
+        run: make perf
