@@ -139,17 +139,16 @@ let yaml = to_string_with_opt(
 
 ## Performance benchmark
 
-Run the release-mode benchmark and linear-scaling regression checks
-with:
+Run the release-mode benchmark against `serde_yaml` with:
 
 ```sh
 cargo bench --bench performance
 ```
 
-The check compares a workload with 4x its input size; a linear parser
-or serializer should scale by about 4x, while a quadratic regression
-scales by about 16x. The threshold includes margin for noisy CI
-runners.
+The benchmark runs 10 rounds, comparing `rmsd_yaml` with `serde_yaml`
+in each round. A round fails when parsing throughput is below 30% of
+`serde_yaml`, or serialization throughput is below 150% of
+`serde_yaml`. Five or more failing rounds out of 10 fail the check.
 
 ## License
 
